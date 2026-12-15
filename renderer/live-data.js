@@ -3685,7 +3685,7 @@
     return {
       layer,
       close,
-      onClose(cleanup) { cleanups.push(cleanup); },
+      onClose(cleanup) { if (closed) cleanup(); else cleanups.push(cleanup); },
       canvas() {
         const canvas = document.createElement('canvas');
         canvas.className = 'lc-canvas';
@@ -3868,22 +3868,16 @@
   }
 
   async function playFileEffect(layer, effect, level, payload) {
-    const code = await bridge.run('celebration', 'effect.code', { id: effect.id });
-    const url = URL.createObjectURL(new Blob([String(code)], { type: 'text/javascript' }));
-    try {
-      const module = await import(/* @vite-ignore */ url);
-      if (typeof module.default !== 'function') throw new Error('本地效果需要默认导出播放函数');
-      const root = document.createElement('div');
-      root.className = 'lc-file-root';
-      layer.layer.append(root);
-      const cleanup = module.default({
-        root, level, reducedMotion: celebrationReduced(),
-        assetUrl: (assetId) => dataUrlOf(assetOf(assetId))
-      }, {
-        level, at: new Date().toISOString(), ...payload, params: effect.params || {}
-      });
-      if (typeof cleanup === 'function') layer.onClose(cleanup);
-    } finally { URL.revokeObjectURL(url); }
+    const { token } = await bridge.effectFrame({
+      id: effect.id, level, reducedMotion: celebrationReduced(),
+      payload: { level, at: new Date().toISOString(), ...payload, params: effect.params || {} },
+    });
+    let closed = false;
+    layer.onClose(() => {
+      if (closed) return;
+      closed = true;
+      void bridge.releaseEffectFrame(token).catch(() => {});
+    });
   }
 
   function playCelebration(level, effect, payload = {}) {

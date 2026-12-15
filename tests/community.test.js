@@ -66,7 +66,8 @@ test('资源路由限制站点、文件类型、页面与后台入口，并附�
   const doc = get('ui/index.html?nonce=abc');
   assert.equal(doc.status, 200);
   assert.match(doc.headers.get('content-security-policy'), /connect-src 'none'/);
-  assert.match(doc.headers.get('content-security-policy'), /script-src 'self';/);
+  assert.match(doc.headers.get('content-security-policy'), /script-src 'self' plugin:;/);
+  assert.equal(doc.headers.get('access-control-allow-origin'), '*');
   assert.equal(get('ui/app.js').status, 200);
   assert.equal(get('runtime.js', 'runtime').status, 200);
   assert.equal(get('ui/index.html', 'runtime').status, 403);

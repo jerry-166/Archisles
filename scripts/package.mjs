@@ -33,7 +33,7 @@ const output = await packager({
   ...(existsSync(runtime.zip) ? { electronZipDir: runtime.cache } : { electronZipDir: undefined }),
   appCopyright: '行动工作台', win32metadata: { CompanyName: 'Local Workbench', FileDescription: '行动工作台', ProductName: '行动工作台' },
   // /data 是客户端自己的数据库（开发态），不能打进安装包；打包态用 userData 下的库
-  ignore: [/^\/\.gitignore$/, /^\/assets\/brand(\/|$)/, /^\/(docs|操作手册及脚本|examples)(\/|$)/, /^\/[^/]+\.md$/i, /(?:^|\/)\.env(?:\.|$)/i, /\.(pem|key|p12|pfx|db|sqlite)$/i, /^\/artifacts($|\/)/, /^\/dist($|\/)/, /^\/tests($|\/)/, /^\/scripts($|\/)/, /^\/data($|\/)/, /^\/\.runtime($|\/)/, /^\/\.tmp($|\/)/, /^\/package-lock\.json$/],
+  ignore: [/^\/\.gitignore$/, /^\/assets\/(?!mascot-crane-256\.png$)/, /^\/(docs|操作手册及脚本|examples)(\/|$)/, /^\/[^/]+\.md$/i, /(?:^|\/)\.env(?:\.|$)/i, /\.(pem|key|p12|pfx|db|sqlite)$/i, /^\/artifacts($|\/)/, /^\/dist($|\/)/, /^\/tests($|\/)/, /^\/scripts($|\/)/, /^\/data($|\/)/, /^\/\.runtime($|\/)/, /^\/\.tmp($|\/)/, /^\/package-lock\.json$/],
 }).finally(() => rm(tmpdir, { recursive: true, force: true, maxRetries: 5 }));
 console.log(`Windows 客户端已生成：${path.join(output[0], 'ActionWorkbench.exe')}`);
 const zip = path.join(outDir, `ActionWorkbench-windows-x64-${version}.zip`);

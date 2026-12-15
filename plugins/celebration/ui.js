@@ -132,7 +132,7 @@ export function mount(root, context) {
 }
 export function mountBackground(context) {
   let data = context.data, cursor = context.events.at(-1)?.sequence || 0, revision = -1;
-  const runtime = createCelebrationRuntime({ fetchState: async () => data, fetchCode: (id) => context.query('effect.code', { id }), assetUrl: (id) => assetUrl(data.assets.find((asset) => asset.id === id)) });
+  const runtime = createCelebrationRuntime({ fetchState: async () => data, assetUrl: (id) => assetUrl(data.assets.find((asset) => asset.id === id)) });
   return {
     async update(next) {
       data = next.data;

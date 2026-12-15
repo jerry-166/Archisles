@@ -20,7 +20,16 @@ export function storeFixture() {
         grants: ['data.read:mail-workflow/company.summary'] };
       const files = {
         'manifest.json': Buffer.from(JSON.stringify(manifest)),
-        'runtime.js': Buffer.from(broken ? 'throw new Error("不兼容")' :
+        'runtime.js': Buffer.from(broken ? `const codes = [];
+          for (const [method, params] of [
+            ['storage.read', {key:'count'}], ['storage.mutate', {key:'count',value:42}],
+            ['notify.push', {}], ['task.report', {}]
+          ]) {
+            try { await pluginRuntime.call(method, params); codes.push('allowed'); }
+            catch (error) { codes.push(error.message.split(' ')[0]); }
+          }
+          console.log('trial-results:' + codes.join(','));
+          throw new Error("不兼容");` :
           `pluginRuntime.start(async () => {
             const count = (await pluginRuntime.call('storage.read', {key:'count'}) || 0) + 1;
             await pluginRuntime.call('storage.mutate', {key:'count', value:count});

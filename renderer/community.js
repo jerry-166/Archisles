@@ -47,7 +47,7 @@
   }
   function send(view, message) {
     if (active !== view || !view.frame?.isConnected) return;
-    view.frame.contentWindow.postMessage({ v: 1, instanceId: view.instanceId, ...message }, view.origin);
+    view.frame.contentWindow.postMessage({ v: 1, instanceId: view.instanceId, ...message }, view.messageOrigin === 'null' ? '*' : view.messageOrigin);
   }
 
   function header(view, update) {
@@ -87,7 +87,8 @@
       }
       const frame = document.createElement('iframe');
       Object.assign(view, init, { frame });
-      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+      view.messageOrigin = 'null';
+      frame.setAttribute('sandbox', 'allow-scripts');
       frame.title = plugin.name;
       frame.referrerPolicy = 'no-referrer';
       frame.src = init.src;
@@ -120,7 +121,8 @@
   window.addEventListener('message', async (event) => {
     const view = active;
     const msg = event.data;
-    if (!view?.frame || event.source !== view.frame.contentWindow || event.origin !== view.origin || !msg) return;
+    if (!view?.frame || event.source !== view.frame.contentWindow || !msg) return;
+    if (event.origin !== view.messageOrigin) return;
     if (msg.t === 'ready' && msg.nonce === view.nonce && !view.starting) {
       if (msg.v !== 1) return fail(view, '插件协议版本不兼容');
       view.starting = true;

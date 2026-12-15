@@ -48,7 +48,10 @@ export function createStore({ host, window, pluginsDir, url, fetchImpl }) {
         else await host.checkOfficial(prior, directory, manifest);
         if (catalog.reason(prior) || ledger.current(pluginId)?.sha256 !== before.sha256) throw new Error('当前安装状态已变更');
         ledger.rollback(pluginId);
-        if (bundle) community.register(bundle, prior, false);
+        if (bundle) {
+          community.register(bundle, prior, false);
+          if (before.publisherId !== prior.publisherId) await community.clearPageStorage(bundle);
+        }
         return { restart: !bundle, rollback: true };
       }
       const envelope = catalog.permit(pluginId);
@@ -64,7 +67,10 @@ export function createStore({ host, window, pluginsDir, url, fetchImpl }) {
           if (catalog.permit(pluginId) !== envelope) throw new Error('索引已更新，请重新确认');
         },
       });
-      if (bundle) community.register(bundle, item, !before);
+      if (bundle) {
+        community.register(bundle, item, !before);
+        if (before && before.publisherId !== item.publisherId) await community.clearPageStorage(bundle);
+      }
       return { restart: official };
     } finally { busy = false; }
   }

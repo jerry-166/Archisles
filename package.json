@@ -1,7 +1,7 @@
 {
   "name": "campus-workbench-client",
   "productName": "行动工作台",
-  "version": "0.3.3-rc.2",
+  "version": "0.3.3-rc.3",
   "private": true,
   "description": "离线单机求职工作台：主进程只读数据层、IPC 与 v0.3.1 渲染层",
   "engines": {
@@ -13,6 +13,8 @@
     "prestart": "node scripts/ensure-electron.mjs",
     "start": "electron .",
     "test": "node --test tests/*.test.js",
+    "test:p1": "node scripts/acceptance-p1.mjs",
+    "test:effect": "node scripts/acceptance-effect.mjs",
     "package": "node scripts/package.mjs",
     "sign:store": "node scripts/sign-store.mjs",
     "check:submission": "node scripts/check-submission.mjs",

@@ -33,7 +33,7 @@ export function createCatalog({ ledger, url, fetchImpl, keys = releaseKeys, onBl
     }
   }
   function reason(item) {
-    if (!blocks) return '尚无有效封禁清单';
+    if (!blocks) return '';
     return blocks.payload.blocked.find(x => x.id === item.id && (!x.sha256 || x.sha256 === item.sha256))?.reason || '';
   }
   function permit(id) {

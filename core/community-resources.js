@@ -9,7 +9,7 @@ const types = {
   '.woff2': 'font/woff2', '.woff': 'font/woff',
 };
 const policy = [
-  "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data:",
+  "default-src 'none'", "script-src 'self' plugin:", "style-src 'self' 'unsafe-inline'", "img-src 'self' data:",
   "font-src 'self'", "connect-src 'none'", "object-src 'none'", "base-uri 'none'", "form-action 'none'",
   "frame-src 'none'", "worker-src 'none'",
 ].join('; ');
@@ -60,6 +60,7 @@ export function resourceResponse(bundle, role, request) {
     if (file.type === types['.html'] && (runtime ? name !== 'runtime.html' : !bundle.manifest.pages.some((p) => p.entry === name))) return deny();
     return new Response(file.body, { headers: {
       'Content-Type': file.type, 'Content-Security-Policy': policy, 'X-Content-Type-Options': 'nosniff',
+      'Access-Control-Allow-Origin': '*',
       'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
       'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=()',
     } });

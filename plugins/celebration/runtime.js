@@ -223,7 +223,20 @@ export async function createPlugin(ctx) {
           return target;
         });
       },
-      'effect.code'(input) { const data = ctx.read(); if (!data.allow_code_plugins || get(data, input.id).kind !== 'file' || !data.codes[input.id]) throw new Error('本地代码未启用或不存在'); return data.codes[input.id]; },
+      'effect.code'(input) {
+        const data = ctx.read();
+        if (!data.allow_code_plugins || typeof input.id !== 'string' || get(data, input.id).kind !== 'file' ||
+            !data.codes[input.id]) throw new Error('本地代码未启用或不存在');
+        const code = data.codes[input.id];
+        if (!input.forFrame) return code;
+        const effect = get(data, input.id);
+        if (!effect.enabled || !data.installed) throw new Error('效果或庆祝反馈未启用');
+        if (!levels.slice(0, 3).includes(input.level) || ![input.level, 'both'].includes(effect.level)) {
+          throw new Error('效果与演示场景不匹配');
+        }
+        const assets = Object.fromEntries(data.assets.map(a => [a.id, `data:${a.mime};base64,${a.data}`]));
+        return { code, assets };
+      },
       'effect.preview': (input) => ctx.mutate((data, effects) => {
         const effect = get(data, input.id);
         if (!effect.enabled || !data.installed || effect.kind === 'file' && !data.allow_code_plugins) throw new Error('效果或庆祝反馈未启用');

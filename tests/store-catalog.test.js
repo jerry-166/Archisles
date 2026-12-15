@@ -21,6 +21,21 @@ function setup(t) {
   return { fixture, ledger, start, dir, fetchImpl };
 }
 
+test('没有封禁清单时只表示无法判断封禁，不把已安装插件判为 blocked', () => {
+  const catalog = createCatalog({ ledger: null, url: 'https://store.example/index.json', keys: [] });
+  assert.equal(catalog.reason({ id: 'focus-counter', sha256: 'a'.repeat(64) }), '');
+});
+
+test('仅索引有效、封禁清单签名无效时不误判封禁，仍拒绝安装', async t => {
+  const { fixture, start } = setup(t);
+  fixture.blocks.signature = 'invalid';
+  const catalog = start();
+  const result = await catalog.refresh();
+  assert.equal(result.online, false);
+  assert.equal(result.plugins[0].reason, '');
+  assert.throws(() => catalog.permit(fixture.item.id), /有效索引与封禁清单/);
+});
+
 test('原发布者卸载后换作者也要求签名条目包含转让标记', t => {
   const { fixture, ledger } = setup(t);
   const item = fixture.item;

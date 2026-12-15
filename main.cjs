@@ -1,5 +1,8 @@
 const electron = require('electron');
-electron.protocol.registerSchemesAsPrivileged([{ scheme: 'plugin', privileges: { standard: true, secure: true } }]);
+electron.protocol.registerSchemesAsPrivileged([
+  { scheme: 'plugin', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+  { scheme: 'celebration', privileges: { standard: true, secure: true } },
+]);
 const { app, BrowserWindow, ipcMain, dialog, Notification, shell, safeStorage, session } = electron;
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
@@ -325,12 +328,14 @@ if (locked) app.whenReady().then(async () => {
   window.webContents.on('will-navigate', (event, url) => { if (url !== indexUrl) event.preventDefault(); });
   const { createCommunity } = await import('./desktop/community.js');
   const { createStore } = await import('./desktop/store.js');
+  const { createEffectFrames } = require('./desktop/effect-frames.cjs');
+  const effectFrames = createEffectFrames({ parent: window });
   const store = createStore({ host, window, pluginsDir: userPluginsDir, url: pluginStoreIndexUrl, fetchImpl: storeFetch });
   const community = createCommunity({ electron, host, root: __dirname, dataDir: app.getPath('userData'), window, isMainDocument,
     pluginsDir: userPluginsDir, catalog: store.catalog });
   store.attach(community);
   await community.restore();
-  window.once('closed', () => { community.close(); app.quit(); });
+  window.once('closed', () => { community.close(); effectFrames.close(); app.quit(); });
   window.webContents.session.webRequest.onBeforeRequest((details, callback) => {
     let allowed = community.allowFrameRequest(details);
     if (details.frame?.url?.startsWith('plugin:')) {
@@ -350,6 +355,12 @@ if (locked) app.whenReady().then(async () => {
     snapshot: ({ view }) => host.snapshot({ view }),
     pickPath: ({ kind, defaultPath }) => choosePath(kind, defaultPath),
     invoke: ({ pluginId, command, payload }) => host.invoke(pluginId, command, payload),
+    async effectFrame({ id, level, reducedMotion, payload }) {
+      // 代码与图片留在主进程，避免超过通用 IPC 限额，也不接受渲染进程提交的任意脚本。
+      const { code, assets } = await host.invoke('celebration', 'effect.code', { id, level, forFrame: true });
+      return effectFrames.create({ code, assets, level, reducedMotion, payload });
+    },
+    releaseEffectFrame: ({ token }) => effectFrames.release(token),
     setEnabled: ({ pluginId, enabled }) => host.setEnabled(pluginId, enabled),
     uninstall: ({ pluginId, deleteData }) => host.uninstall(pluginId, { deleteData }),
     reinstall: ({ pluginId }) => host.reinstall(pluginId),

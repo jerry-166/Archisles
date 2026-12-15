@@ -57,8 +57,8 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
     get enabled() { return registry.get(bundle.id) === bundle && bundle.options.enabled; } });
   const approvals = bundle => bundle.item ? ledger.list(bundle.id) : [];
   function allowed(bundle, method) {
-    if (!bundle.options.enabled || !bundle.manifest.permissions.includes(method)) return false;
-    return !bundle.item || ledger.authorize(identity(bundle), method, null, false);
+    if (bundle.trial || !bundle.options.enabled || !bundle.manifest.permissions.includes(method)) return false;
+    return !bundle.item ? bundle === bundled : ledger.authorize(identity(bundle), method, null, false);
   }
   function cross(bundle, method, params, chain) {
     if (!gateway) throw denied();
@@ -219,10 +219,8 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
   ipcMain.handle('community:runtime', (event, request) => respond(request, () => {
     const entry = senderEntry(event);
     const { bundle } = entry;
-    if (bundle.slot) {
-      if (request.method !== 'storage.read') throw denied();
-      return storage().run(bundle, request.method, request.params);
-    }
+    // 试运行只允许完成 ready 握手，不能读取旧版本的业务数据。
+    if (bundle.trial) throw denied();
     return checked(bundle, request.method, () => {
       if (!runtimeMethods.has(request.method) || !bundle.options.enabled) throw denied();
       const parent = request.parentId ? pending.get(request.parentId) : null;
@@ -283,6 +281,7 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
     requests.add(key);
     const { bundle } = instance;
     try {
+      if (bundle.trial) throw denied();
       if (exportsMethods.has(method)) return await cross(bundle, method, params);
       if (method === 'config.get') return bundle.options.config || {};
       if (method === 'page.navigate') {
@@ -377,7 +376,9 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
             next.config = Object.fromEntries(Object.entries(bundle.manifest.config).map(([k, v]) => [k, v.default]));
             storage().saveOptions(bundle, next);
           }
-          await shared.clearStorageData({ origin: bundle.origin });
+          if (message.clear === true || message.action === 'clear') {
+            await shared.clearStorageData({ origin: bundle.origin });
+          }
           if (bundle.item && !next.installed && message.action === 'uninstall') {
             ledger.uninstall(bundle.id);
             const base = path.join(pluginsDir, '.versions');
@@ -482,10 +483,7 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
         (stored.dataVersion ?? 1) !== (bundle.manifest.dataVersion ?? 1)) {
       throw new Error('当前插件数据版本不兼容，已保留原版本');
     }
-    if (prior && prior.publisherId !== bundle.publisherId) {
-      await shared.clearStorageData({ origin: bundle.origin });
-    }
-    const probe = { ...bundle, slot: randomUUID(), options: { enabled: true } };
+    const probe = { ...bundle, slot: randomUUID(), trial: true, options: { enabled: true } };
     const trial = await runtime(probe);
     retire(trial);
     return bundle;
@@ -501,6 +499,9 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
       }
     }
   }
-  return { allowFrameRequest, close, block, restore, register, checkCandidate, providers: () =>
+  async function clearPageStorage(bundle) {
+    await shared.clearStorageData({ origin: bundle.origin });
+  }
+  return { allowFrameRequest, close, block, restore, register, checkCandidate, clearPageStorage, providers: () =>
     [host.companyProvider(), ...[...registry.keys()].map(provider)].filter(Boolean) };
 }

@@ -1,7 +1,7 @@
 import { BUILTIN } from './builtins.js';
 import { createEffectQueue } from './queue.js';
 
-export function createCelebrationRuntime({ fetchState, fetchCode, assetUrl }) {
+export function createCelebrationRuntime({ fetchState, assetUrl }) {
   let state = null, registry = new Map(), overlay = null, generation = 0;
   const errors = [];
   function clearOverlay() {
@@ -32,12 +32,12 @@ export function createCelebrationRuntime({ fetchState, fetchCode, assetUrl }) {
     },
   });
   async function loadFile(id) {
-    const url = URL.createObjectURL(new Blob([await fetchCode(id)], { type: 'text/javascript' }));
-    try {
-      const mod = await import(/* @vite-ignore */ url);
-      if (typeof mod.default !== 'function') throw new Error('本地效果须默认导出播放函数');
-      return mod.default;
-    } finally { URL.revokeObjectURL(url); }
+    if (!window.workbench?.effectFrame) throw new Error('当前宿主不支持隔离播放');
+    return (ctx, payload) => {
+      const created = window.workbench.effectFrame({ id, level: ctx.level, reducedMotion: ctx.reducedMotion, payload });
+      created.catch(e => errors.push(String(e.message)));
+      return () => { void created.then(({ token }) => window.workbench.releaseEffectFrame(token)).catch(() => {}); };
+    };
   }
   async function refresh() {
     const revision = ++generation;

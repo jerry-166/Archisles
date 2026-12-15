@@ -15,6 +15,7 @@
   "core/store-catalog.js",
   "desktop/community-preload.cjs",
   "desktop/community.js",
+  "desktop/effect-frames.cjs",
   "desktop/notifications.js",
   "desktop/store.js",
   "domain/SOURCE.json",

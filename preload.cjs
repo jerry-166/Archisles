@@ -46,6 +46,8 @@ contextBridge.exposeInMainWorld('workbench', {
     return result.data;
   },
   run: (pluginId, command, payload = {}) => request('invoke', { pluginId, command, payload }),
+  effectFrame: (options) => request('effectFrame', options),
+  releaseEffectFrame: (token) => request('releaseEffectFrame', { token }),
   setEnabled: (pluginId, enabled) => request('setEnabled', { pluginId, enabled }),
   uninstall: (pluginId, deleteData = false) => request('uninstall', { pluginId, deleteData }),
   reinstall: (pluginId) => request('reinstall', { pluginId }),
