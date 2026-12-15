@@ -1,0 +1,7 @@
+{
+  "id": "mail-workflow", "name": "邮件应聘流程", "version": "1.0.0", "apiVersion": 1,
+  "runtime": "runtime.js", "ui": "ui.js", "backgroundUi": true,
+  "pages": [{ "id": "companies", "title": "公司档案", "icon": "▣" }, { "id": "inbox", "title": "收件箱", "icon": "✉" }, { "id": "timeline", "title": "求职日程", "icon": "↗" }, { "id": "calendar", "title": "求职日历", "icon": "▦" }, { "id": "reminders", "title": "提醒与投递", "icon": "⚙" }, { "id": "mail-settings", "title": "邮箱读取", "icon": "⚙" }],
+  "commands": ["mail.import", "mail.message", "mail.history", "mail.resolve", "mail.alias", "mail.round", "mail.settings", "mail.sync", "mail.cancel", "mail.company", "event.status", "event.time", "event.verify", "event.delete", "mail.open", "reminder.rules", "reminder.tick", "reminder.retry", "smtp.settings", "smtp.test"],
+  "config": { "reminders": { "type": "boolean", "default": true, "label": "在客户端运行期间检查求职提醒" } }
+}

@@ -1,0 +1,7 @@
+{
+  "id": "growth-archive", "name": "成长档案", "version": "1.0.0", "apiVersion": 1,
+  "runtime": "runtime.js", "ui": "ui.js", "backgroundUi": true,
+  "pages": [{ "id": "growth", "title": "成长档案", "icon": "✦" }, { "id": "growth-settings", "title": "成长设置", "icon": "⚙" }],
+  "commands": ["growth.settings", "growth.moment", "growth.note", "growth.reconcile"],
+  "config": {}
+}

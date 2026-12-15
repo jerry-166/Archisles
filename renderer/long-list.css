@@ -1,0 +1,388 @@
+/*
+ * 长列表边界：数据量大时页面不再无限拉长。
+ * 约定：列表在卡片内部滚动，页面本身保持一屏左右；分组头吸顶；分页器固定在列表下方。
+ * 颜色一律走主题变量，深色模式不用另写一套。
+ */
+
+.live-scroll {
+  max-height: min(64vh, 620px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-right: 2px;
+}
+
+.live-scroll > .group-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin-top: 0;
+  padding: 10px 1px 8px;
+  background: var(--bg);
+}
+
+.live-scroll > .group-head:first-child { padding-top: 2px; }
+
+/* 侧栏里的长列表（公司列表、收件箱导航）不参与分页，只做内部滚动 */
+.live-scroll.side { max-height: min(56vh, 520px); }
+
+.live-pager {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 2px 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* 底部翻页条：吸在内容区底部，列表内部滚动时它不动，窗口再矮也不会被挤出视口 */
+.live-pager.sticky {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  margin-top: 4px;
+  padding: 8px 2px;
+  background: var(--bg);
+  border-top: 1px solid var(--line-soft);
+}
+
+.live-pager .spacer { flex: 1; }
+.live-pager .live-pager-info { white-space: nowrap; }
+.live-pager button[disabled] { opacity: .45; cursor: default; }
+
+/*
+ * 数据行的元信息允许换行：日程里的签到说明、链接动辄一两百字，
+ * 原型按 nowrap 单行排会被右侧裁掉，关键信息（签到时间、考点）看不到。
+ */
+#page-timeline .row-meta > span,
+#page-recruitment .row-meta > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#page-timeline .row-meta { row-gap: 2px; }
+
+.live-count-note { font-size: 11px; color: var(--muted); padding: 6px 2px 0; }
+
+/* 积累成就有多条来源时并排给出，点哪条就跳哪条 */
+.growth-sources { display: flex; flex-wrap: wrap; gap: 0 14px; margin-top: 2px; }
+.growth-sources .source-link { padding-top: 4px; }
+
+/* 便签墙：便签多时内部滚动，月历与录入框不被挤到屏幕外 */
+.journal-grid.live-scroll {
+  max-height: min(58vh, 560px);
+  align-items: start;
+  /* 便签是斜贴的，旋转后的边角会撑出几像素；这里只做纵向滚动，不要底部那条横向滚动条 */
+  overflow-x: hidden;
+  /* .live-scroll 统一留 2px 右侧内衬，便签右侧的角标会被裁掉，这里补回和左侧一致的内衬 */
+  padding-right: 10px;
+}
+
+/* 事项卡片默认收起小行动，展开后才占高度；长标题不撑破布局 */
+.todo-detail[hidden] { display: none; }
+.todo-title { word-break: break-word; }
+
+/* 筛选与空分组统一走 hidden，避免被组件自身的 display 覆盖 */
+.card[hidden], .stack[hidden], .group-head[hidden], .journal-grid[hidden] { display: none !important; }
+
+/*
+ * 单滚动条页面：主体就是一条长列表时，页面本身不再滚动，只保留列表内部那条。
+ * 有直接子级 .live-scroll 的 .app-content 改为满高列布局：页头、筛选、录入框保持原高，
+ * 列表内容短时按内容高度收住，内容长时收缩到剩余高度、只在内部滚动。
+ */
+.app-content:has(> .live-scroll) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app-content:has(> .live-scroll) > :not(.live-scroll) {
+  flex: none;
+}
+
+.app-content:has(> .live-scroll) > .live-scroll {
+  /* 列表吃掉剩余高度：短页时卡片跟着到底，翻页条不会随行数上下浮动 */
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+}
+
+/*
+ * 成长档案：页头、统计、Tab 与筛选固定，足迹/成就只在各自视口内滚动。
+ * 之前整页跟着记录变长，外层出一条滚动条；这里和求职日程一样，只留列表内部那条。
+ */
+#page-growth .app-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-growth .app-content > :not([data-view-panel]) { flex: none; }
+
+#page-growth .app-content > [data-view-panel] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-growth .app-content > [data-view-panel][hidden] { display: none !important; }
+
+#page-growth [data-view-panel] > :not(.live-scroll) { flex: none; }
+
+#page-growth [data-view-panel] > .live-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+/*
+ * 提醒与投递：三个 Tab 各自是一张长表，列表挂在面板里而不是 .app-content 直属，
+ * 这里把面板也变成满高列：可见面板吃掉剩余高度，表格内部只留一条滚动条。
+ */
+#page-reminders .app-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-reminders .app-content > :not([data-view-panel-group]) { flex: none; }
+
+#page-reminders .app-content > [data-view-panel-group] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-reminders .app-content > [data-view-panel-group][hidden] { display: none; }
+
+#page-reminders [data-view-panel-group] > :not(.list-card) { flex: none; }
+
+#page-reminders [data-view-panel-group] > .list-card {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow: auto;
+}
+
+/*
+ * 公司档案 · 卡片视图：页头、搜索条和底部翻页条都固定，中间的卡片区自己滚动。
+ * 这样翻页时行数多少都不改变翻页条位置，页面也不会再多出一条外层滚动条。
+ */
+#page-companies .app-content:has(> [data-view-panel="cards"]:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-companies .app-content:has(> [data-view-panel="cards"]:not([hidden])) > :not([data-view-panel-group]) {
+  flex: none;
+}
+
+#page-companies .app-content > [data-view-panel="cards"]:not([hidden]) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-companies [data-view-panel="cards"] > .company-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  align-content: start;
+}
+
+#page-companies [data-view-panel="cards"] > :not(.company-grid) {
+  flex: none;
+}
+
+/*
+ * 收件箱 / 求职日程：列表挂在 Tab 面板里，面板改成满高列，
+ * 列表吃满剩余高度、只在内部滚动，窗口再矮也不会多出第二条外层滚动条。
+ */
+#page-inbox .app-content,
+#page-timeline .app-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-inbox .app-content > :not([data-view-panel-group]),
+#page-timeline .app-content > :not([data-view-panel-group]) { flex: none; }
+
+#page-inbox .app-content > [data-view-panel-group],
+#page-timeline .app-content > [data-view-panel-group] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-inbox [data-view-panel-group][hidden],
+#page-timeline [data-view-panel-group][hidden] { display: none !important; }
+
+#page-inbox [data-view-panel-group] > :not(.list-card),
+#page-timeline [data-view-panel-group] > :not(.live-scroll) { flex: none; }
+
+#page-inbox [data-view-panel-group] > .list-card,
+#page-timeline [data-view-panel-group] > .live-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+/*
+ * 今日：聚合看板一屏放下。右列「需要你核对」的邮件可能几十封，
+ * 让它和底部「快速记手账」拼成满高列：卡片吃剩余高度、邮件在卡内滚动，
+ * 页面本身不再被拉长（否则滚到底只看得到左列一小截，下面空一大片）。
+ */
+#page-today .app-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-today .app-content > .app-page-head,
+#page-today .app-content > .stats { flex: none; }
+
+#page-today .app-content > .split {
+  flex: 1 1 auto;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+  overflow: hidden;
+}
+
+#page-today .split > .stack {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  /* 放大字号后行内标签偶尔会比栏宽宽一两像素，裁掉而不是冒横向条 */
+  overflow-x: hidden;
+}
+
+/* 左列两张卡按剩余高度均分：卡片边框一直到底，页面底部不再空出一块白 */
+#page-today .split > div.stack > section.card {
+  flex: 1 1 auto;
+  /* 内容比分配到的空间高时不再压缩，交给整列滚动 */
+  min-height: min-content;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-today .split > div.stack > section.card > .card-head { flex: none; }
+
+/* 卡片被撑高后，行内容按剩余空间匀开，而不是全挤在顶部留一大块空白 */
+#page-today .split > div.stack > section.card > .list-row,
+#page-today .split > div.stack > section.card > .state-demo {
+  margin-top: auto;
+  margin-bottom: auto;
+}
+
+#page-today .split > aside.stack > section.card:first-child {
+  flex: 1 1 auto;
+  min-height: 188px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-today .split > aside.stack > section.card:first-child > .card-head { flex: none; }
+
+#page-today .split > aside.stack > section.card:first-child > .today-review-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+#page-today .split > aside.stack > section.card { flex: none; }
+
+/* 分屏或矮窗口：一屏本来放不下两张卡，改成整列一条滚动条，
+   别在卡片里再套一条（嵌套滚动比页面滚还难受） */
+@media (max-height: 700px) {
+  #page-today .split > aside.stack > section.card:first-child { flex: 0 0 auto; min-height: 0; }
+  #page-today .split > aside.stack > section.card:first-child > .today-review-scroll { overflow-y: visible; }
+}
+
+/*
+ * 求职日程：月历卡片吃到页面底部，行高按剩余空间分配；
+ * 否则卡片只有几行高，下面空出一大片。
+ */
+#page-calendar .app-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-calendar .app-content > .app-page-head,
+#page-calendar .app-content > .tabs { flex: none; }
+
+#page-calendar .app-content > .cal-card {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/*
+ * 公司档案 · 列表视图：左右两栏各自满高，列表在栏内滚动；
+ * 窄窗口时页面本身不再往下溢出（那时会同时出现外层和列表两条滚动条）。
+ */
+#page-companies .app-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-companies .app-content > :not([data-view-panel-group]) { flex: none; }
+
+#page-companies .app-content > [data-view-panel-group] {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-companies .app-content > [data-view-panel-group][hidden] { display: none !important; }
+
+#page-companies .company-layout {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: stretch;
+  /* 行高跟容器走：左右两栏永远等高，右栏内容再长也只在栏内滚动 */
+  grid-template-rows: minmax(0, 1fr);
+}
+
+#page-companies .company-events {
+  /* 邮件原文里常有几百字的长链接，不给断点就会横着顶出一条滚动条 */
+  overflow-x: hidden;
+}
+
+#page-companies .company-event h4,
+#page-companies .company-event p,
+#page-companies .company-event .event-link {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+#page-companies .company-layout > .card {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#page-companies .company-layout > .card > :not(.live-scroll) { flex: none; }
+
+#page-companies .company-layout > .card > .live-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+

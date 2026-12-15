@@ -1,0 +1,98 @@
+{
+  "description": "正式领域源码的白名单快照，不包括服务器入口、数据库、个人配置或 validation。需显式运行脚本更新，不在打包时自动读取变化中的实验。clientOnly 为 true 的条目带客户端扩展或只属于客户端，脚本不会覆盖。",
+  "entries": [
+    {
+      "source": "server/mailBody.js",
+      "sha256": "38013efe524b44c1cb700310c4ef4aa5f16552d641576d7ed4e851870cd6cafb"
+    },
+    {
+      "source": "server/mailTemporal.js",
+      "sha256": "85de27f0e4a964141df9650abbedb37e3e878b640fde4f49d6461540545a0457",
+      "clientOnly": true
+    },
+    {
+      "source": "server/mailRecordExtraction.js",
+      "sha256": "a91ea50ef98ee6cb356f5e32d96c80d9ba759c3b9526f7a283cce74763373566"
+    },
+    {
+      "source": "server/mailEntities.js",
+      "sha256": "cbfd43ef04dfa83a2ac378a0ef397f223cbfe6635864e938c525105ae5411638"
+    },
+    {
+      "source": "server/mailExtractor.js",
+      "sha256": "526ad1a03a4a9d50da772869b8d2b1c59728591736435c84bf294ce4f733d988"
+    },
+    {
+      "source": "server/mailIdentity.js",
+      "sha256": "a36fcf5d66cd0cf56e6853c59b3db61cb6e34b97cd1b0cfa78610513135fc22a"
+    },
+    {
+      "source": "server/mailIdentityConfig.js",
+      "sha256": "29f8d10d9004fbe673ab399dfc06d33f2189df52b9e382b94766b5aa1ad2b4df"
+    },
+    {
+      "source": "server/mailUnassigned.js",
+      "sha256": "3120c24a6ef1b86fb29a39d41e469454ed7ab28b8fb82effc7912a731c7a47fb",
+      "clientOnly": true
+    },
+    {
+      "source": "server/mailEventFacts.js",
+      "sha256": "407c0331e3e166fc6754a1f982ea28595e67b8998b50cbd05d75a0eb6a352697",
+      "clientOnly": true
+    },
+    {
+      "source": "server/mailShared.js",
+      "sha256": "ff81cd7c1380d6ffb4810e3535c67edc35c515915eff0806decc349c9b8ea70f"
+    },
+    {
+      "source": "server/mailRecords.js",
+      "sha256": "2965552d5173536e1540aa98ed098815644f3b9e7b88b0227b75f17c52d89e62"
+    },
+    {
+      "source": "server/mailStore.js",
+      "sha256": "6d7c27a9d8d27ef722e36c52dced09d6d372fc302bc4287a5f2bc4e7378750c5",
+      "clientOnly": true
+    },
+    {
+      "source": "server/mailSync.js",
+      "sha256": "4fedc75c1c428187a9366e3993c4ca977595f02d0582f79feb032be373aafe21"
+    },
+    {
+      "source": "server/imapSource.js",
+      "sha256": "dad30427f04938ab55a403008eca746e9e4c43019defaad7f646e79ea5a08ec0"
+    },
+    {
+      "source": "server/mailAttachments.js",
+      "sha256": "0aadad2e50da0cd2e00f2474dc44c1bdfb430f31dbc47c21ebb301c1dcaf6587"
+    },
+    {
+      "source": "server/reminderAudit.js",
+      "sha256": "9595bea5c6d76f2a8f6c81c8dcde42e4b2b6f9ea458d41c7fc7664b182ab1f59",
+      "clientOnly": true
+    },
+    {
+      "source": "server/reminderContent.js",
+      "sha256": "ad576b5d382ef850027f432510c6f2e89c23ec776190d7fa6aa1c130f01148ba"
+    },
+    {
+      "source": "server/materials.js",
+      "sha256": "5dc32ce37ffd91244d8c2af240f4decdb5950c886b1873c3ece4a7ed045282e3",
+      "clientOnly": true
+    },
+    {
+      "source": "server/growthStore.js",
+      "sha256": "79deb67e3170cc0c0d9ebb7b30eb35d119d1fbc8558f419e0ca82b7a7118c90c",
+      "clientOnly": true
+    },
+    {
+      "source": "server/dailyText.js",
+      "sha256": "fad922b57292ea283ef1ffdfe2cf32e4c70f5205157894b9c807a5ea4d1844d2",
+      "clientOnly": true
+    },
+    {
+      "source": "server/achievementRules.js",
+      "sha256": "666d6031d6fab81ab61b14e5891b7b7ad3618dc1baa2f4991025c6e1c86711c2",
+      "clientOnly": true
+    }
+  ]
+}

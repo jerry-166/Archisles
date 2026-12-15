@@ -1,0 +1,7 @@
+{
+  "id": "learning-materials", "name": "学习资料", "version": "1.0.0", "apiVersion": 1,
+  "runtime": "runtime.js", "ui": "ui.js",
+  "pages": [{ "id": "materials", "title": "学习资料", "icon": "▥" }],
+  "commands": ["root.add", "root.update", "root.scan", "root.remove", "material.read", "material.resource", "material.open", "material.link", "material.record", "material.update", "material.history", "material.company", "material.company.auto", "material.company.ignore", "material.company.bulk", "company.rule.save", "company.rule.remove", "company.alias.save", "company.alias.remove", "company.create", "company.refresh"],
+  "config": { "autoScan": { "type": "boolean", "default": true, "label": "自动检查已关联目录的变动" } }
+}

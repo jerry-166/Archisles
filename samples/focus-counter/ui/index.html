@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>专注计数</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <p>累计完成</p>
+    <div class="count"><output id="count">—</output> 次专注</div>
+    <div class="buttons">
+      <button id="add" disabled>＋ 记录一次</button>
+      <button id="clear" disabled>清零</button>
+    </div>
+    <p id="status" role="status">正在读取…</p>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

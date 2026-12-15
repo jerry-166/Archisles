@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; frame-src plugin:; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>行动工作台 v0.3.3-rc.1</title>
+<link rel="stylesheet" href="prototype.css">
+<link rel="stylesheet" href="app-mode.css">
+<link rel="stylesheet" href="long-list.css">
+<link rel="stylesheet" href="community.css">
+</head>
+<body>
+<main class="doc-main" id="document"></main>
+<dialog class="prototype-dialog" id="prototype-dialog" aria-labelledby="dialog-title">
+    <div class="dialog-shell">
+      <header class="dialog-head"><div><h2 id="dialog-title"></h2><p id="dialog-description"></p></div><button class="btn ghost icon-only" data-close aria-label="关闭">×</button></header>
+      <div class="dialog-body" id="dialog-body"></div>
+      <footer class="dialog-footer"><button class="btn" data-close>取消</button><button class="btn primary" id="dialog-confirm">保存设置</button></footer>
+    </div>
+  </dialog>
+  <div id="global-toast" hidden>已保存</div>
+<script src="prototype.js"></script>
+<script src="persist.js"></script>
+<script src="live-data.js"></script>
+<script src="live-todos.js"></script>
+<script src="community-shell.js"></script>
+<script src="community.js"></script>
+</body>
+</html>

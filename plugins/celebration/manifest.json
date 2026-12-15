@@ -1,0 +1,8 @@
+{
+  "id": "celebration", "name": "庆祝反馈", "version": "1.0.0", "apiVersion": 1,
+  "runtime": "runtime.js", "ui": "ui.js", "backgroundUi": true,
+  "pages": [{ "id": "effects", "title": "庆祝效果", "icon": "✧" }],
+  "commands": ["celebration.settings", "effect.create", "effect.update", "effect.delete", "effect.import", "effect.replaceCode", "effect.code", "effect.preview", "asset.import", "asset.delete"],
+  "config": {}
+}
+

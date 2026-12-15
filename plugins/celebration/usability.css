@@ -1,0 +1,64 @@
+.celebration-scene-grid,
+.celebration-effect-grid,
+.celebration-asset-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.celebration-scene-grid,
+.celebration-effect-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+}
+
+.celebration-asset-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 125px), 1fr));
+}
+
+.celebration-scene-grid {
+  margin-block: 16px 24px;
+}
+
+.celebration-scene-grid .settings-card,
+.celebration-effect-grid .settings-card,
+.celebration-asset-grid .settings-card {
+  margin: 0;
+  min-width: 0;
+  padding: 16px;
+}
+
+.celebration-scene .toolbar-actions {
+  margin-top: 12px;
+}
+
+.celebration-section {
+  margin-block: 24px;
+}
+
+.celebration-section > .settings-heading {
+  margin-bottom: 12px;
+}
+
+.celebration-asset img {
+  display: block;
+  object-fit: contain;
+  margin-bottom: 10px;
+}
+
+.celebration-asset h3,
+.celebration-effect-grid h3 {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.celebration-asset .toolbar-actions {
+  margin-top: 9px;
+}
+
+.celebration-advanced > summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+
+.celebration-advanced .celebration-effect-grid:not(:empty) {
+  margin-top: 14px;
+}

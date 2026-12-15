@@ -1,0 +1,96 @@
+.recruitment-switch,
+.recruitment-tools {
+  margin-block: 12px;
+}
+
+.recruitment-switch button {
+  border-color: var(--line);
+}
+
+.recruitment-filter-card {
+  display: grid;
+  gap: 12px;
+}
+
+.recruitment-scope,
+.recruitment-filter-card .search-form,
+.recruitment-filters {
+  margin: 0;
+}
+
+.recruitment-filter-card .search-form,
+.recruitment-filters {
+  align-items: end;
+}
+
+.recruitment-filter-card .search-form > input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.recruitment-filter-card .field {
+  min-width: 0;
+}
+
+.recruitment-filters .field {
+  max-width: min(100%, 220px);
+}
+
+.recruitment-filters .field select {
+  max-width: 100%;
+}
+
+.recruitment-results {
+  display: grid;
+  gap: 12px;
+  margin-block: 8px 16px;
+}
+
+.recruitment-results .recruitment-card {
+  padding: 16px 20px;
+  margin: 0;
+}
+
+.recruitment-card-heading {
+  display: flex;
+  align-items: start;
+  gap: 12px;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.recruitment-card-heading h2 {
+  font-size: 16px;
+}
+
+.recruitment-position {
+  margin-top: 4px;
+  font-size: 13px;
+}
+
+.recruitment-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 9px;
+  overflow-wrap: anywhere;
+}
+
+.recruitment-card .recruitment-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.recruitment-card-actions {
+  margin-top: 10px;
+}
+
+.recruitment-detail p {
+  overflow-wrap: anywhere;
+}
+
+.recruitment-degree-settings .setting-toggle {
+  margin-top: 5px;
+}

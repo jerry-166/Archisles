@@ -1,0 +1,16 @@
+{
+  "id": "action-workbench",
+  "name": "行动工作台",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "runtime": "runtime.js",
+  "ui": "ui.js",
+  "pages": [
+    { "id": "todos", "title": "Top Todo", "icon": "◎" },
+    { "id": "daily", "title": "每日手账", "icon": "▤" }
+  ],
+  "commands": ["daily.create", "daily.update", "daily.delete", "daily.annotation", "daily.promote", "todo.create", "todo.update", "todo.delete", "todo.move", "todo.reorder", "item.create", "item.update", "item.delete"],
+  "config": {
+    "notifyOnComplete": { "type": "boolean", "default": true, "label": "完成重点事项时，在通知中心留下一条记录" }
+  }
+}

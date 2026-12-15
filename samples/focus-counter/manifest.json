@@ -1,0 +1,10 @@
+{
+  "id": "focus-counter",
+  "name": "专注计数",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "runtime": "runtime.js",
+  "pages": [{ "id": "home", "title": "专注计数", "placement": "nav", "entry": "ui/index.html", "order": 60 }],
+  "commands": ["focus.record", "focus.start", "focus.cancel"],
+  "permissions": ["ui.toast", "ui.confirm", "ui.setActions", "ui.setBadge", "notify.push", "task.report", "search.provide"]
+}
