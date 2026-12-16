@@ -1,4 +1,10 @@
-# 行动工作台
+# Archisles · 个人行动工作台
+
+![Archisles · 一个人，也可以拥有许多世界。](media/archisles-banner.png)
+
+准备秋招，找实习。用 Archisles 从邮件里提取笔试和面试安排，按公司找资料，跟进每一次投递。
+
+Archisles 是「行动工作台」的新名称。已发布的 v0.3.3-rc.3 仍使用原来的名称和图标，提供 ZIP 解压版。安装包尚未发布。
 
 ## Windows x64 预发布版
 
