@@ -1,3 +1,5 @@
+import { reviewMail } from './mail-review.js';
+import { createHash } from 'node:crypto';
 /**
  * 求职数据写入层：客户端直接写本地 SQLite（与 Web 端同一份库），口径逐条对应 server/routes.js。
  *
@@ -5,10 +7,12 @@
  * 客户端扩展只有一条：todo.reorder —— 拖拽到任意位置时整组重写序号，
  * Web 端只有逐位上移/下移（POST /top-todos/:id/move），逐位调用太啰嗦。
  */
+import { createMailStore } from '../domain/server/mailStore.js';
 import { DatabaseSync } from 'node:sqlite';
 import { parseDailyText, parseTopTodoText } from '../domain/server/dailyText.js';
 import { ensureEventFacts, hydrateEvent } from '../domain/server/mailEventFacts.js';
 import { sharedMemberIds, syncSharedSessions } from '../domain/server/mailShared.js';
+import { ensureRecruitmentSchema } from './recruitment-store.js';
 
 const PRIORITIES = ['P0', 'P1', 'P2'];
 const TODO_STATUSES = ['active', 'done'];
@@ -32,8 +36,11 @@ export function openDashboardWriter(file) {
 export function createDashboardWriter(db) {
   // 事件的签到字段存在 mail_event_details；旧库可能没有这张表，写时间前先保证它存在。
   ensureEventFacts(db);
+  // 招聘来源表与 job_postings 的 source_id 等列：旧库首次打开写入层时补齐（幂等）。
+  ensureRecruitmentSchema(db);
   const transaction = (run) => {
-    db.exec('BEGIN');
+    if (db.isTransaction) return run();
+    db.exec('BEGIN IMMEDIATE');
     try { const result = run(); db.exec('COMMIT'); return result; }
     catch (error) { try { db.exec('ROLLBACK'); } catch { /* 已回滚 */ } throw error; }
   };
@@ -85,6 +92,7 @@ export function createDashboardWriter(db) {
       id: row.id, name: row.name, status: row.status, notes: row.notes || '',
       latest_stage: row.latest_stage || null, first_contact_at: row.first_contact_at || null,
       eventIds,
+      marks: hasTable('career_marks') ? db.prepare('SELECT id FROM career_marks WHERE company_id=?').all(row.id).map(item => item.id) : [],
       looseEventIds,
       messageIds: hasTable('mail_messages') ? db.prepare('SELECT id FROM mail_messages WHERE company_id=?').all(row.id).map((item) => item.id) : [],
       applicationIds: hasTable('mail_applications') ? db.prepare('SELECT id FROM mail_applications WHERE company_id=?').all(row.id).map((item) => item.id) : [],
@@ -105,8 +113,15 @@ export function createDashboardWriter(db) {
     return Date.parse(a) <= Date.parse(b) ? a : b;
   };
 
-  return {
-    'todo.create'({ name, priority = 'P1' }) {
+  const writer = {
+    'todo.create'({ name, priority = 'P1', source }) {
+      if (source) return transaction(() => {
+        if (!['event','sma','posting','material'].includes(source.kind) || !source.id) throw new Error('来源无效');
+        const { id } = writer['todo.create']({ name, priority });
+        db.exec('CREATE TABLE IF NOT EXISTS task_sources(todo_id INTEGER PRIMARY KEY REFERENCES top_todos(id) ON DELETE CASCADE, kind TEXT, source_id TEXT)');
+        db.prepare('INSERT OR REPLACE INTO task_sources VALUES(?,?,?)').run(id,source.kind,String(source.id));
+        return { id };
+      });
       const title = text(name);
       if (!title) throw new Error('事项名称不能为空');
       if (!PRIORITIES.includes(priority)) throw new Error('优先级无效');
@@ -548,6 +563,7 @@ export function createDashboardWriter(db) {
           // 日程：按 id 精确搬（含文本同名未挂 id 的），文本统一成最终公司名
           for (const eventId of [...snapshot.eventIds, ...snapshot.looseEventIds]) db.prepare('UPDATE events SET company_id=?, company=? WHERE id=?').run(target.id, finalName, eventId);
           if (snapshot.messageIds.length) db.prepare('UPDATE mail_messages SET company_id=? WHERE company_id=?').run(target.id, source.id);
+          if (snapshot.marks.length) db.prepare('UPDATE career_marks SET company_id=? WHERE company_id=?').run(target.id, source.id);
           if (snapshot.applicationIds.length) db.prepare('UPDATE mail_applications SET company_id=? WHERE company_id=?').run(target.id, source.id);
 
           // 岗位别名与证据：目标已有同键时保留目标值，其余搬过来
@@ -610,6 +626,7 @@ export function createDashboardWriter(db) {
           if (db.prepare('SELECT id FROM companies WHERE id=?').get(source.id)) throw new Error(`撤销失败：「${source.name}」的档案占位已被重新使用`);
           db.prepare('INSERT INTO companies(id,name,status,first_contact_at,latest_stage,notes) VALUES(?,?,?,?,?,?)')
             .run(source.id, source.name, source.status || 'applying', source.first_contact_at || null, source.latest_stage || null, source.notes || null);
+          for (const mark of source.marks || []) db.prepare('UPDATE career_marks SET company_id=? WHERE id=? AND company_id=?').run(source.id, mark, target.id);
           for (const eventId of source.eventIds) db.prepare('UPDATE events SET company_id=?, company=? WHERE id=?').run(source.id, source.name, eventId);
           for (const eventId of source.looseEventIds || []) db.prepare('UPDATE events SET company_id=NULL, company=? WHERE id=?').run(source.name, eventId);
           for (const messageId of source.messageIds) db.prepare('UPDATE mail_messages SET company_id=? WHERE id=?').run(source.id, messageId);
@@ -641,6 +658,155 @@ export function createDashboardWriter(db) {
 
     /* ------------------------------ 招聘机会 ------------------------------ */
 
+    // 仅在本人确认后追加岗位，不覆盖已有备注，也不制造邮件或日程。
+    'company.archive'({ id, archived }) {
+      const row = companyRow(id);
+      db.exec('CREATE TABLE IF NOT EXISTS career_archive(company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE)');
+      if (archived) db.prepare('INSERT OR IGNORE INTO career_archive VALUES(?)').run(row.id);
+      else db.prepare('DELETE FROM career_archive WHERE company_id=?').run(row.id);
+      return { id: row.id };
+    },
+
+    'analysis.candidate'({ sourceId, serverId, item, fetchedAt }) {
+      return transaction(() => {
+        const row = db.prepare('SELECT * FROM wechat_messages WHERE source_id=? AND server_id=? AND expired=0').get(sourceId, serverId);
+        if (!row || row.fetched_at !== fetchedAt) throw new Error('聊天快照已变化或过期，请重新读取');
+        const source = [row.title,row.content,row.url,row.record_items_json].filter(Boolean).join('\n');
+        const fields = { msg_time: row.msg_time, server_id: serverId };
+        for (const field of ['company','position','location','batch','apply_url']) {
+          const value = text(item[field]);
+          if (value && (!source.includes(value) || value.length > 500)) throw new Error('结果与快照不一致，请重新分析');
+          fields[field] = value;
+        }
+        if (!fields.company || !fields.position) throw new Error('请核实公司与岗位');
+        if (fields.apply_url && !/^https?:\/\/[^\s]+$/i.test(fields.apply_url)) throw new Error('链接无效');
+        const key = 'ai:' + createHash('sha256').update(JSON.stringify([sourceId,serverId,fields.company,fields.position,fields.batch])).digest('hex');
+        const prior = db.prepare('SELECT id FROM job_postings WHERE source_id=? AND server_id=? AND company=? AND position=?').get(sourceId, serverId,fields.company,fields.position);
+        if (prior) return { existing: true };
+        fields.extras = { batch: fields.batch, extractor: 'ollama-qwen3-0.6b-v1' };
+        const stamp = now();
+        const result = db.prepare("INSERT OR IGNORE INTO recruitment_candidates(source_id,message_id,server_id,fields_json,raw_snippet,reason,created_at,updated_at) VALUES(?,?,?,?,?,'本地模型 · 需人工核对',?,?)")
+          .run(sourceId,key,serverId,JSON.stringify(fields),text(item.evidence).slice(0,240),stamp,stamp);
+        return { existing: !result.changes };
+      });
+    },
+    'application.save'({ kind, id, archive, companyId, name, role }) {
+      return transaction(() => {
+        const sma = kind === 'sma';
+        const table = sma ? 'sma_postings' : 'job_postings';
+        const before = db.prepare('SELECT * FROM ' + table + ' WHERE id=?').get(Number(id));
+        if (!before) throw new Error('招聘机会已失效');
+        const operation = sma ? 'smaPosting.status' : 'posting.status';
+        const original = archive && companyId ? companyRow(companyId) : null;
+        const previous = original && hasTable('career_marks') ? db.prepare('SELECT * FROM career_marks WHERE company_id=? ORDER BY id').all(original.id) : [];
+        writer[operation]({ id, status: 'applied' });
+        let company = null;
+        let marks = [];
+        if (archive) {
+          const target = original || writer['company.create']({ name });
+          if (role) writer['company.appendRole']({ id: target.id, name: target.name, role });
+          writer['company.mark']({ companyId: target.id, kind, id, role });
+          company = companyRow(target.id);
+          marks = db.prepare('SELECT * FROM career_marks WHERE company_id=? ORDER BY id').all(target.id);
+        }
+        db.exec('CREATE TABLE IF NOT EXISTS application_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, posting INTEGER, snapshot TEXT)');
+        const after = db.prepare('SELECT * FROM ' + table + ' WHERE id=?').get(Number(id));
+        const undoId = db.prepare('INSERT INTO application_changes(kind,posting,snapshot) VALUES(?,?,?)').run(kind,Number(id),JSON.stringify({ original, previous, company, marks, status: before.status, oldTime: before.updated_at, after })).lastInsertRowid;
+        return { undoId, companyId: company?.id };
+      });
+    },
+    'application.undo'({ kind, id }) {
+      return transaction(() => {
+        const change = hasTable('application_changes') && db.prepare('SELECT * FROM application_changes WHERE kind=? AND posting=? ORDER BY id DESC LIMIT 1').get(kind,Number(id));
+        if (!change) throw new Error('没有可撤销的新投递');
+        const { original, previous, company, marks, status, oldTime, after } = JSON.parse(change.snapshot);
+        const table = kind === 'sma' ? 'sma_postings' : 'job_postings';
+        const check = (a,b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error('记录已有后续更改，请先核对，未执行撤销'); };
+        check(db.prepare('SELECT * FROM '+table+' WHERE id=?').get(Number(id)),after);
+        if (company) {
+          check(companyRow(company.id),company);
+          check(db.prepare('SELECT * FROM career_marks WHERE company_id=? ORDER BY id').all(company.id),marks);
+          db.prepare('DELETE FROM career_marks WHERE company_id=?').run(company.id);
+          for (const m of previous) db.prepare('INSERT INTO career_marks(id,company_id,source,source_key,role,batch,title,marked_at) VALUES(?,?,?,?,?,?,?,?)').run(m.id,m.company_id,m.source,m.source_key,m.role,m.batch,m.title,m.marked_at);
+          if (original) db.prepare('UPDATE companies SET notes=? WHERE id=?').run(original.notes,original.id);
+          else {
+            for (const t of ['events','mail_applications','mail_company_evidence','mail_position_aliases','career_archive','materials']) {
+              if (hasTable(t) && db.prepare('PRAGMA table_info('+t+')').all().some(c=>c.name==='company_id') && db.prepare('SELECT 1 FROM '+t+' WHERE company_id=?').get(company.id)) throw new Error('新公司已有其他关联，无法整体撤销');
+            }
+            if (hasTable('mail_company_aliases')) {
+              db.prepare('DELETE FROM mail_company_aliases WHERE company_id=? AND alias_key=?').run(company.id,companyKey(company.name));
+              if (db.prepare('SELECT 1 FROM mail_company_aliases WHERE company_id=?').get(company.id)) throw new Error('新公司已有别名，无法整体撤销');
+            }
+            db.prepare('DELETE FROM companies WHERE id=?').run(company.id);
+          }
+        }
+        db.prepare('UPDATE '+table+' SET status=?,updated_at=? WHERE id=?').run(status,oldTime,Number(id));
+        db.prepare('DELETE FROM application_changes WHERE id=?').run(change.id);
+        return { status };
+      });
+    },
+    'company.mark'({ companyId, kind, id, role }) {
+      return transaction(() => {
+        const company = companyRow(companyId);
+        const sma = kind === 'sma';
+        const row = db.prepare(sma ? 'SELECT * FROM sma_postings WHERE id=?' : 'SELECT * FROM job_postings WHERE id=?').get(Number(id));
+        if (!row || row.status !== 'applied') throw new Error('投递状态已改变，请重新确认');
+        const source = sma ? 'sma' : row.source_id || 'wechat:legacy';
+        const key = String((sma ? row.rid : row.message_id) || row.id);
+        db.exec(`CREATE TABLE IF NOT EXISTS career_marks (
+          id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
+          source TEXT NOT NULL, source_key TEXT NOT NULL, role TEXT NOT NULL, batch TEXT NOT NULL,
+          title TEXT NOT NULL, marked_at TEXT NOT NULL, UNIQUE(source, source_key, role))`);
+        const roles = [...new Set(text(role).split(/[、,，;；]/).map(text).filter(Boolean))];
+        if (roles.length) db.prepare("DELETE FROM career_marks WHERE source=? AND source_key=? AND company_id=? AND role=''").run(source, key, company.id);
+        else if (db.prepare('SELECT 1 FROM career_marks WHERE source=? AND source_key=? AND company_id=?').get(source, key, company.id)) return { companyId };
+        for (const position of roles.length ? roles : ['']) {
+          const prior = db.prepare('SELECT company_id FROM career_marks WHERE source=? AND source_key=? AND role=?').get(source,key,position);
+          if (prior && prior.company_id !== company.id) throw new Error('这次投递已有其他归属，请先在原档案解除');
+          db.prepare('INSERT OR IGNORE INTO career_marks(company_id,source,source_key,role,batch,title,marked_at) VALUES(?,?,?,?,?,?,?)')
+            .run(company.id,source,key,position,text(row.batch),text(row.company),now());
+        }
+        return { companyId };
+      });
+    },
+
+    'company.unlink'({ id, companyId }) {
+      return { removed: db.prepare('DELETE FROM career_marks WHERE id=? AND company_id=?').run(Number(id), Number(companyId)).changes };
+    },
+
+    'company.appendRole'({ id, name, role }) {
+      return transaction(() => {
+        const company = companyRow(id);
+        if (company.name !== name) throw new Error('档案名称已变，请重新核对');
+        const value = text(role);
+        if (!value || value.length > 120 || /[\r\n]/.test(value)) throw new Error('请填写 120 字以内的岗位');
+        const line = '已投递 · ' + value;
+        const notes = company.notes || '';
+        if (notes.split(/\r?\n/).includes(line)) return { id: company.id };
+        const next = notes ? notes + '\n' + line : line;
+        if (next.length > 500) throw new Error('档案备注已满，请整理后重试');
+        db.prepare('UPDATE companies SET notes=? WHERE id=?').run(next, company.id);
+        return { id: company.id };
+      });
+    },
+
+    'mail.local.resolve'({ id, patch, acceptMissingPosition }) {
+      const mail = createMailStore({ db });
+      const row = mail.message(String(id));
+      if (!row || row.state !== 'pending') throw new Error('本地邮件已处理或不存在');
+      return reviewMail(db, mail, String(id), patch || {}, acceptMissingPosition === true);
+    },
+
+    'event.stage'({ id, stage }) {
+      if (!['', 'first', 'second', 'hr'].includes(stage)) throw new Error('轮次无效');
+      const row = db.prepare("SELECT id FROM events WHERE id=? AND event_type='interview'").get(Number(id));
+      if (!row) throw new Error('没有找到该场面试');
+      db.exec('CREATE TABLE IF NOT EXISTS growth_stages(event_id INTEGER PRIMARY KEY, stage TEXT NOT NULL)');
+      if (!stage) db.prepare('DELETE FROM growth_stages WHERE event_id=?').run(row.id);
+      else db.prepare('INSERT OR REPLACE INTO growth_stages(event_id,stage) VALUES(?,?)').run(row.id, stage);
+      return { id: row.id, stage };
+    },
+
     'posting.status'({ id, status }) {
       if (!POSTING_STATUSES.includes(status)) throw new Error('状态无效');
       const postingId = Number(id);
@@ -668,6 +834,7 @@ export function createDashboardWriter(db) {
       return { id: postingId, status };
     }
   };
+  return writer;
 }
 
 /** 把渲染进程传来的操作名映射到写入层；返回 {ok,data} 或 {ok:false,error}，不抛错。 */

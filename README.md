@@ -1,6 +1,6 @@
 # Archisles · 个人行动工作台
 
-![Archisles · 一个人，也可以拥有许多世界。](media/archisles-banner.png)
+![Archisles · 一个人，也可以拥有许多世界。](https://raw.githubusercontent.com/jerry-166/action-workbench-releases/main/media/archisles-banner.png)
 
 准备秋招，找实习。用 Archisles 从邮件里提取笔试和面试安排，按公司找资料，跟进每一次投递。
 
@@ -24,6 +24,8 @@ if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { th
 
 ## 从源码运行
 
+当前源码为 0.3.3-rc.14。公开版支持通过 MCP 连接微信群招聘来源，也可以导入 JSON。公开版不含微信数据库直连模块。上方下载链接仍对应已发布的旧版。
+
 在 Windows x64 上使用 Node.js 22.22.1 或兼容版本，在本目录运行以下命令。
 
 ```powershell
@@ -31,6 +33,8 @@ npm ci --ignore-scripts  # 按锁文件安装，构建脚本将校验并解压 E
 npm test               # 运行插件相关隔离测试
 npm run package        # 在 dist 下生成 Windows 压缩包
 node scripts/verify-distribution.mjs  # 核验运行文件和公钥配置
+npm run installer       # 按已校验的 ZIP 生成当前用户安装包，需要 7z.exe
+npm run installer -- --check  # 在独立目录验收安装、覆盖与卸载
 npm run test:p1        # 使用临时数据检查插件页面及后台
 npm run test:effect    # 验证本地效果子窗口及回收
 ```

@@ -18,7 +18,7 @@
 
   titles.start = '开始';
   document.querySelector('#document').insertAdjacentHTML('beforeend', docPage('start', '', '', '', '',
-    appShell('start', '<div class="start-body"></div>', '<button class="btn small" data-goto="settings" data-settings-target="store">插件商店</button>', '选择已启用的插件，或在设置中恢复行动工作台。')));
+    appShell('start', '<div class="island-intro"><img src="../assets/archisles/art/stars.png" alt=""><h2>一个人，也可以拥有许多世界。</h2></div><div class="start-body"></div>', '<button class="btn small" data-goto="settings" data-settings-target="plugins">插件中心</button>', '选择已启用的插件，或在设置中恢复行动工作台。')));
 
   function navigation() {
     for (const nav of document.querySelectorAll('.app-nav')) {
@@ -35,7 +35,7 @@
           const button = document.createElement('button');
           const route = key(plugin.id, item.id);
           button.dataset.communityOpen = route;
-          button.classList.toggle('active', route === window.communityPage?.route());
+          button.classList.toggle('active', !!nav.closest('#page-community') && route === window.communityPage?.route());
           button.innerHTML = icon('grid', 13) + '<span></span>';
           button.querySelector('span').textContent = item.title;
           if (badges.get(route)) {
@@ -83,14 +83,14 @@
     }
     if (body.children.length < 2) {
       const empty = document.createElement('p');
-      empty.textContent = '尚无可用页面，打开插件管理即可恢复。';
+      empty.textContent = '尚无可用页面，打开插件中心即可恢复。';
       body.append(empty);
     }
     const manage = document.createElement('button');
     manage.className = 'btn small primary';
     manage.dataset.goto = 'settings';
     manage.dataset.settingsTarget = 'plugins';
-    manage.textContent = '插件管理';
+    manage.textContent = '插件中心';
     body.append(manage);
     if (records.length) {
       const recent = document.createElement('h3');
@@ -200,21 +200,122 @@
         } else if (action === 'clear') {
           if (await views().confirmCommunityClear(find(pluginId).name)) await configure(pluginId, action);
         } else if (action === 'uninstall') {
-          const choice = await views().confirmCommunityRemoval(find(pluginId).name);
+          const plugin = find(pluginId);
+          const choice = await views().confirmCommunityRemoval(plugin?.name || pluginId, plugin);
           if (choice === null) return;
-          await configure(pluginId, action, false, choice);
+          const updated = await configure(pluginId, action, false, choice);
           views().invalidateStore();
+          if (plugin?.local) toast(choice ? `已卸载「${plugin.name}」并清除数据` : `已卸载「${plugin.name}」，数据已保留，可重新导入继续使用`);
         } else await configure(pluginId, action, !find(pluginId)?.search);
       }
     } catch (error) { toast(error.message); }
   });
   const trail = [];
+  const saved = [];
+  const focused = new WeakMap();
+  const controlSelector = 'input,button,textarea,select,a,[tabindex]';
+  document.addEventListener('focusin', ({ target }) => {
+    const page = target.closest('.doc-page');
+    if (page && !target.closest('.app-nav,.app-topbar,[data-goto]')) focused.set(page, target);
+  });
+  function capture() {
+    const id = trail[pos];
+    const page = document.getElementById('page-' + id);
+    if (!page?.classList.contains('active')) return;
+    const focus = focused.get(page);
+    const scroll = [...page.querySelectorAll('*')].flatMap(node => {
+      if (!node.scrollTop && !node.scrollLeft || !node.classList.length) return [];
+      const selector = '.' + [...node.classList].map(CSS.escape).join('.');
+      return [[selector, [...page.querySelectorAll(selector)].indexOf(node), node.scrollLeft, node.scrollTop]];
+    });
+    const fields = [...page.querySelectorAll(controlSelector)];
+    const index = fields.indexOf(focus);
+    saved[pos] = { scroll, index, tag: focus?.tagName, top: window.scrollY,
+      selection: focus?.selectionStart, filters: window.routeState?.save(id),
+      journal: id === 'daily' ? window.workbenchLiveTodos?.selected() : null };
+  }
+  async function restore(id, snapshot) {
+    if (!snapshot) return;
+    const page = document.getElementById('page-' + id);
+    if (!page) return;
+    await window.routeState?.restore(id, snapshot.filters);
+    if (snapshot.journal) window.workbenchLiveTodos?.restore(snapshot.journal);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (!page.classList.contains('active')) return;
+    const field = page.querySelectorAll(controlSelector)[snapshot.index];
+    if (field && field.tagName === snapshot.tag && !field.closest('[hidden]')) {
+      field.focus({ preventScroll:true });
+      if (snapshot.selection != null && field.selectionStart != null) field.setSelectionRange(snapshot.selection, snapshot.selection);
+    }
+    for (const [selector,n,x,y] of snapshot.scroll) page.querySelectorAll(selector)[n]?.scrollTo(x,y);
+    window.scrollTo(0, snapshot.top);
+  }
   let pos = -1;
   let restoring = false;
+  function nextIndex(step) {
+    for (let i = pos + step; trail[i]; i += step) {
+      const [id, page] = trail[i].split('/');
+      if (page) {
+        if (find(id)?.enabled) return i;
+        continue;
+      }
+      const target = id === 'calendar' ? 'timeline' : id;
+      const nav = [...document.querySelectorAll('.doc-page.active [data-goto]')].find(el => el.dataset.goto === target);
+      if (document.getElementById('page-' + id) && !nav?.hidden) return i;
+    }
+    return -1;
+  }
+
+  function paintHistory() {
+    const header = document.querySelector('.doc-page.active .app-topbar');
+    if (!header) return;
+    let controls = header.querySelector('.host-history');
+    if (!controls) {
+      controls = document.createElement('nav');
+      controls.className = 'host-history';
+      controls.setAttribute('aria-label', '访问历史');
+      header.prepend(controls);
+      for (const step of [-1, 1]) {
+        const button = document.createElement('button');
+        button.className = 'top-icon';
+        button.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></svg>';
+        if (step > 0) button.firstChild.style.transform = 'rotate(180deg)';
+        button.setAttribute('aria-label', step < 0 ? '后退' : '前进');
+        button.onclick = () => void travel(step);
+        controls.append(button);
+      }
+    }
+    [...controls.children].forEach((button, n) => {
+      const route = trail[nextIndex(n ? 1 : -1)];
+      button.disabled = restoring || !route;
+      button.title = button.getAttribute('aria-label') + (route ? ' · ' + (titles[route] || route) : '');
+    });
+  }
+
+  async function travel(step) {
+    const idx = nextIndex(step);
+    if (idx < 0 || restoring || document.querySelector('dialog[open]')) return;
+    const [id, pageId] = trail[idx].split('/');
+    capture();
+    restoring = true;
+    try {
+      if (pageId) await open(id, { pageId });
+      else go(id);
+      pos = idx;
+      if (!pageId) await restore(id, saved[pos]);
+    } finally {
+      restoring = false;
+      paintHistory();
+    }
+  }
+
   function record(route) {
+    queueMicrotask(paintHistory);
     if (restoring || route === trail[pos]) return;
+    capture();
+    saved.splice(pos + 1);
     trail.splice(++pos, Infinity, route);
-    if (trail.length > 100) { trail.shift(); pos--; }
+    if (trail.length > 100) { trail.shift(); saved.shift(); pos--; }
   }
   record(document.querySelector('.doc-page.active')?.id.slice(5) || 'today');
   window.addEventListener('workbench:navigate', ({ detail }) => { if (detail !== 'community') record(detail); });
@@ -226,19 +327,7 @@
       buttons[Number(key) - 1]?.click();
       return;
     }
-    const step = key === 'arrowleft' ? -1 : 1;
-    let idx = pos + step;
-    while (trail[idx]) {
-      const [id, pageId] = trail[idx].split('/');
-      if (pageId ? find(id)?.enabled : !document.querySelector('.doc-page.active .app-nav [data-goto="' + id + '"]')?.hidden) {
-        pos = idx;
-        restoring = true;
-        try { if (pageId) await open(id, { pageId }); else go(id); }
-        finally { restoring = false; }
-        return;
-      }
-      idx += step;
-    }
+    if (key === 'arrowleft' || key === 'arrowright') await travel(key === 'arrowleft' ? -1 : 1);
   });
   bridge.onCommunityInvalidated(id => {
     window.communityPage?.disabled(id);
@@ -250,5 +339,5 @@
     finally { void bridge.approveInstall(message.token, allow).catch(error => toast(error.message)); }
   });
   bridge.onCommunityChanged(() => { void refresh().catch(() => {}); });
-  void refresh(true).catch(() => toast('插件管理数据暂时不可用'));
+  void refresh(true).catch(() => toast('插件中心数据暂时不可用'));
 })();

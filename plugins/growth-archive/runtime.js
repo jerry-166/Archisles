@@ -15,7 +15,6 @@ export async function createPlugin(ctx) {
     effects.emit('growth.changed', {});
   };
   async function reconcile(silent = false) {
-    const companies = await ctx.services.careerCompanies?.() || ctx.collect('career.companies') || [];
     const historical = await ctx.services.growthFacts?.() || [];
     const live = ctx.collect('growth.facts') || [];
     return sql.write(() => {
@@ -28,43 +27,11 @@ export async function createPlugin(ctx) {
         byId.set(String(fact.id), { ...previous, ...fact, data: { ...(previous?.data || {}), ...(fact.data || {}) } });
       }
       const incoming = [...byId.values()];
-      // 历史面试事实大多没有轮次；同一家公司同一天只把第一场认作一面，
-      // 这样「第一次一面」才会落在真正最早的那场面试，而不是最近同步的一封邮件。
-      const seenInterviewDays = new Set();
-      for (const fact of incoming.filter((item) => item.type === 'interview.completed').sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) {
-        const key = `${fact.data?.title || ''}|${String(fact.at || '').slice(0, 10)}`;
-        if (seenInterviewDays.has(key)) continue;
-        seenInterviewDays.add(key);
-        if (!fact.data?.stage && !fact.data?.inferredStage) fact.data = { ...(fact.data || {}), inferredStage: 'first' };
-      }
-      const offeredCompanies = new Map(companies
-        .filter((company) => String(company.status || '').toLowerCase() === 'offered'
-          || String(company.latest_stage || '').toLowerCase() === 'offered')
-        .map((company) => [company.name, company]));
-      // 公司档案已到 offer，只把这家公司最后一场面试补成 HR；不能把所有面试都当成 HR。
-      for (const [name, company] of offeredCompanies) {
-        const latest = incoming
-          .filter((fact) => fact.type === 'interview.completed' && fact.data?.title === name)
-          .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
-        if (latest && !latest.data?.stage && !latest.data?.inferredStage) {
-          latest.data = { ...(latest.data || {}), inferredStage: 'hr' };
-        }
-      }
-      // 如果这家公司连面试事实都没同步进来，用公司档案里的最近一场面试补一条 HR 事实，
-      // 保证「上层状态覆盖下层状态」在成就里也成立。
-      const seen = new Set(incoming.map((fact) => String(fact.id)));
-      for (const [name, company] of offeredCompanies) {
-        const event = company.latest_interview;
-        if (!event) continue;
-        const id = `interview.completed:${event.id}:inferred`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        incoming.push({
-          id, type: 'interview.completed', subject: String(event.id),
-          at: event.start_time || event.end_time || event.created_at,
-          data: { title: name, eventId: event.id, messageId: event.message_id || '', stage: 'hr', inferredStage: 'hr' },
-          historical: true,
-        });
+      // 推测和历史合成的面试不能授予永久成就。保留已经授予的历史记录。
+      for (const fact of incoming) {
+        if (fact.type !== 'interview.completed') continue;
+        if (String(fact.id).endsWith(':inferred')) fact.data.stage = '';
+        delete fact.data.inferredStage;
       }
       // 当前进度使用公开的最新事实，永久授予与来源快照保存在独立表中。
       sql.db.prepare("DELETE FROM growth_facts WHERE type!='personal.moment'").run();
@@ -77,10 +44,42 @@ export async function createPlugin(ctx) {
       'growth.reconcile': () => reconcile(true),
       'growth.settings': (input) => sql.write(() => growth.setSettings(input), output),
       'growth.moment': (input) => sql.write(() => growth.personal(input), output),
+      'growth.moment.edit': ({ id, title, note, at, remove, restore, revoke }) => sql.write(() => {
+        const recycle = ctx.read().recycle || [];
+        if (restore) {
+          const entry = recycle.find(row => row.id === id);
+          if (!entry) throw new Error('该记录已恢复或已不存在');
+          if (entry.unlock) return { restored: id };
+          if (growth.facts().some(row => row.id === id)) throw new Error('同名记录仍在使用');
+          growth.personal({ ...entry.data, occurred_at: entry.at, request_id: entry.subject });
+          return { restored: id };
+        }
+        if (revoke) {
+          const unlock = growth.state().history.find(row => row.key === id);
+          if (!unlock || recycle.some(row => row.id === id)) throw new Error('成就已撤销或不存在');
+          return { deleted: { id, unlock: true, data: { title: unlock.title } } };
+        }
+        const fact = growth.facts().find(item => item.type === 'personal.moment' && item.id === id);
+        if (!fact) throw new Error('成长时刻已不存在');
+        sql.db.prepare("DELETE FROM growth_facts WHERE id=? AND type='personal.moment'").run(id);
+        if (!remove) return growth.personal({ title, note, occurred_at: at || fact.at, request_id: fact.subject });
+        growth.reconcile([], { silent: true });
+        return { deleted: fact };
+      }, (state, effects, result) => {
+        if (result?.deleted) state.recycle = [...(state.recycle || []), result.deleted];
+        if (result?.restored) state.recycle = (state.recycle || []).filter(row => row.id !== result.restored);
+        output(state, effects);
+      }),
       'growth.note': (input) => sql.write(() => growth.note(input.key, input.note), output),
     },
     ready: () => reconcile(true),
-    snapshot: () => sql.read(() => ({ ...growth.state(), facts: growth.facts(), sources: ctx.collect('growth.sources') })),
+    snapshot: () => sql.read(() => {
+      const recycle = ctx.read().recycle || [];
+      const result = growth.state();
+      result.history = result.history.filter(entry => !recycle.some(row => row.unlock && row.id === entry.key));
+      for (const rule of result.catalog) rule.unlocked = result.history.some(entry => entry.rule_id === rule.id);
+      return { ...result, recycle, facts: growth.facts(), sources: ctx.collect('growth.sources') };
+    }),
     dispose: () => sql.close(),
   };
 }

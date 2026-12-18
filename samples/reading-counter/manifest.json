@@ -1,0 +1,19 @@
+{
+  "id": "reading-counter",
+  "name": "读书计数器",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "author": "Archisles 示例",
+  "description": "点一次加一本，能撤销上一次操作，关掉再打开还能记住。",
+  "runtime": "runtime.js",
+  "pages": [
+    { "id": "home", "title": "读书计数器", "placement": "nav", "entry": "ui/index.html", "order": 80 }
+  ],
+  "commands": ["reading.add", "reading.undo"],
+  "permissions": ["storage.self", "ui.toast", "ui.setBadge"],
+  "purposes": {
+    "storage.self": "只在本机保存阅读记录",
+    "ui.toast": "记录或撤销后给出提示",
+    "ui.setBadge": "在导航上显示累计本数"
+  }
+}

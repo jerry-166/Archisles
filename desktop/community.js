@@ -7,6 +7,8 @@ import { openCommunityStorage, checkMessage, fault } from '../core/community-sto
 import { createExportGateway } from '../core/plugin-exports.js';
 import { createShellState, headerChange, providerItems, targetFor } from '../core/community-shell.js';
 import { readCommunityBundle, resourceResponse } from '../core/community-resources.js';
+import { createLocalLibrary } from '../core/local-plugin.js';
+import { createSubmissionService } from '../core/submission.js';
 
 const denied = () => fault('FORBIDDEN', '当前插件没有此权限');
 const expired = () => fault('TIMEOUT', '插件请求已超时');
@@ -27,7 +29,8 @@ function deadline(promise, ms = 10000) {
 async function respond(request, work) {
   try {
     checkMessage(request);
-    const result = { ok: true, data: await deadline(Promise.resolve().then(work)) };
+    const limit = ['localConfirm', 'submissionInspect', 'submissionSubmit', 'submissionRevise', 'submissionPrExport'].includes(request?.type) ? 30000 : 10000;
+    const result = { ok: true, data: await deadline(Promise.resolve().then(work), limit) };
     checkMessage(result);
     return result;
   } catch (error) { return failure(error); }
@@ -45,6 +48,20 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
   const bundled = readCommunityBundle(path.join(root, 'samples', 'focus-counter'), 'workbench-demo');
   const registry = new Map([[bundled.id, bundled]]);
   const ledger = host.pluginLedger;
+  const local = createLocalLibrary({
+    directory: path.join(dataDir, 'local-plugins'),
+    isBlocked: ({ id, sha256: digest }) => catalog?.reason({ id, sha256: digest }) || '',
+    lookupStore: (id) => {
+      const item = ledger?.current?.(id);
+      if (!item || item.publisherId === 'official') return null;
+      const installed = registry.get(id);
+      return { id, name: installed?.manifest?.name || item.name || id, version: item.version || '', enabled: !!installed?.options?.enabled };
+    },
+  });
+  const submissions = createSubmissionService({
+    directory: path.join(dataDir, 'submissions'),
+    localLibrary: local,
+  });
   const provider = (id) => {
     if (id === 'mail-workflow') return host.companyProvider();
     const bundle = registry.get(id);
@@ -53,11 +70,13 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
       query: (command, payload, chain) => dispatch(bundle, command, payload, null, 10000, null, chain) };
   };
   const gateway = ledger && createExportGateway({ ledger, lookup: provider });
-  const identity = (bundle) => ({ ...bundle.item, id: bundle.id, manifest: bundle.manifest,
+  const identity = (bundle) => ({ ...(bundle.item || {}), publisherId: bundle.publisherId || bundle.item?.publisherId,
+    id: bundle.id, manifest: bundle.manifest,
     get enabled() { return registry.get(bundle.id) === bundle && bundle.options.enabled; } });
   const approvals = bundle => bundle.item ? ledger.list(bundle.id) : [];
   function allowed(bundle, method) {
     if (bundle.trial || !bundle.options.enabled || !bundle.manifest.permissions.includes(method)) return false;
+    if (bundle.local) return bundle.authorized === true && bundle.manifest.permissions.includes(method);
     return !bundle.item ? bundle === bundled : ledger.authorize(identity(bundle), method, null, false);
   }
   function cross(bundle, method, params, chain) {
@@ -111,10 +130,57 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
   const describe = (bundle) => {
     const { id, name, pages, permissions, version } = bundle.manifest;
     const shell = feature(bundle);
-    return { id, name, pages, permissions, version, blocked: bundle.blocked, ...bundle.options, configSchema: bundle.manifest.config,
-      approvals: approvals(bundle), managed: !!bundle.item, jobs: bundle.options.enabled ? shell.jobs() : [],
+    return { id: bundle.id, pluginId: id, name, pages, permissions, version, blocked: bundle.blocked, ...bundle.options, configSchema: bundle.manifest.config,
+      approvals: approvals(bundle), managed: !!bundle.item, local: !!bundle.local,
+      ...(bundle.local ? { instance: bundle.instance, authorized: !!bundle.authorized, localSource: bundle.localSource || '',
+        tampered: bundle.tampered ? true : undefined } : {}),
+      jobs: bundle.options.enabled ? shell.jobs() : [],
       notifications: storage().notifications(bundle), usage: storage().usage(bundle) };
   };
+  function localStub(entry, { tampered = false, blocked = '', installed = entry.installed !== false } = {}) {
+    const manifest = entry.manifest && Array.isArray(entry.manifest.pages) ? entry.manifest : {
+      id: entry.pluginId, name: entry.name || entry.pluginId, version: entry.version || '0.0.0', pages: [], permissions: [],
+      commands: [], config: {}, purposes: {},
+    };
+    const stub = { id: entry.instance, pluginId: entry.pluginId, publisherId: entry.publisherId, manifest,
+      files: new Map(), origin: 'plugin://' + entry.instance, local: true, instance: entry.instance,
+      localSource: entry.source?.label || '', authorized: false, tampered, blocked, directory: null,
+      treeHash: entry.treeHash, sha256: entry.sha256, item: null };
+    feature(stub);
+    stub.options.enabled = false;
+    stub.options.installed = installed;
+    storage().saveOptions(stub, stub.options);
+    return stub;
+  }
+  function localBundleFrom(entry, directory = null) {
+    const bundle = readCommunityBundle(directory || local.directoryFor(entry.instance), entry.publisherId, entry.treeHash);
+    bundle.id = entry.instance;
+    bundle.pluginId = entry.pluginId;
+    bundle.publisherId = entry.publisherId;
+    bundle.origin = 'plugin://' + entry.instance;
+    bundle.local = true;
+    bundle.instance = entry.instance;
+    bundle.localSource = entry.source?.label || '';
+    bundle.sha256 = entry.sha256;
+    bundle.authorized = !!entry.authorized;
+    bundle.item = null;
+    return bundle;
+  }
+  function registerLocal(entry, { fresh = false, directory = null } = {}) {
+    const bundle = localBundleFrom(entry, directory);
+    const previous = registry.get(entry.instance);
+    if (previous) deactivate(previous);
+    feature(bundle);
+    bundle.blocked = catalog?.reason({ id: entry.pluginId, sha256: entry.sha256 }) || '';
+    bundle.options.installed = true;
+    bundle.options.dataVersion = entry.dataVersion ?? bundle.manifest.dataVersion ?? 1;
+    if (fresh) { bundle.options.enabled = true; bundle.options.search = false; }
+    if (bundle.blocked || !entry.authorized) bundle.options.enabled = false;
+    storage().saveOptions(bundle, bundle.options);
+    registry.set(entry.instance, bundle);
+    crashes.delete(entry.instance);
+    return bundle;
+  }
 
   let generation = 0;
   main.on('before-input-event', (event, input) => {
@@ -163,6 +229,7 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
 
   async function runtime(bundle) {
     if (closed || !bundle.options?.enabled) throw denied();
+    if (bundle.local && !bundle.authorized) throw denied();
     const existing = runtimes.get(bundle.slot ?? bundle.id);
     if (existing) { clearTimeout(existing.idle); return existing.ready; }
     if ((crashes.get(bundle.id) || 0) >= 3) throw stopped();
@@ -223,6 +290,7 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
     if (bundle.trial) throw denied();
     return checked(bundle, request.method, () => {
       if (!runtimeMethods.has(request.method) || !bundle.options.enabled) throw denied();
+      if (bundle.local && (!bundle.authorized || !['storage.read', 'storage.mutate', 'log.write', 'grants.list'].includes(request.method))) throw denied();
       const parent = request.parentId ? pending.get(request.parentId) : null;
       if (request.parentId && parent?.entry !== entry) throw denied();
       if (request.method === 'grants.list') return approvals(bundle);
@@ -249,6 +317,7 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
   }
 
   async function dispatch(bundle, command, payload, instanceId = null, timeout = 10000, query = null, chain = [bundle.id]) {
+    if (bundle.local && (!bundle.authorized || command === 'search.query')) throw denied();
     if (command !== 'search.query' && !bundle.manifest.commands.includes(command)) throw denied();
     const entry = await runtime(bundle);
     if (query && (query.generation !== generation || Date.now() >= query.deadline)) { idle(entry); throw expired(); }
@@ -282,14 +351,33 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
     const { bundle } = instance;
     try {
       if (bundle.trial) throw denied();
-      if (exportsMethods.has(method)) return await cross(bundle, method, params);
+      if (bundle.local && !bundle.authorized) throw denied();
+      if (typeof method === 'string' && method.startsWith('review.')) {
+        submissions.review.assertReviewer(bundle);
+        const params = request.params || {};
+        if (method === 'review.sync') return await submissions.review.sync();
+        if (method === 'review.queue') return await submissions.review.queue(params);
+        if (method === 'review.detail') return await submissions.review.detail(params.id);
+        if (method === 'review.claim') return await submissions.review.claim(params.id, params.revision);
+        if (method === 'review.release') return await submissions.review.release(params.id, params.revision);
+        if (method === 'review.recordTest') return await submissions.review.recordTest(params.id, params);
+        if (method === 'review.decide') return await submissions.review.decide(params.id, params);
+        throw denied();
+      }
+      if (exportsMethods.has(method)) {
+        if (bundle.local) throw denied();
+        return await cross(bundle, method, params);
+      }
       if (method === 'config.get') return bundle.options.config || {};
       if (method === 'page.navigate') {
         const target = targetFor(bundle, params);
         if (!target) throw denied();
         return target;
       }
-      if (storageMethods.has(method)) return storage().run(bundle, method, params);
+      if (storageMethods.has(method)) {
+        if (bundle.local && (!bundle.authorized || !bundle.options.enabled)) throw denied();
+        return storage().run(bundle, method, params);
+      }
       if (method === 'command.query') {
         if (params.command === 'search.query') throw denied();
         return await dispatch(bundle, params.command, params.payload, instanceId);
@@ -311,6 +399,145 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
     } finally { requests.delete(key); }
   }
 
+  function localProbe(candidate, stagingDir, existing) {
+    const instance = existing?.instance || ('local-' + randomUUID().replace(/-/g, '').slice(0, 12));
+    const publisherId = existing?.publisherId || instance;
+    const bundle = readCommunityBundle(stagingDir, publisherId, candidate.treeHash);
+    bundle.id = instance;
+    bundle.pluginId = candidate.pluginId;
+    bundle.publisherId = publisherId;
+    bundle.origin = 'plugin://' + instance;
+    bundle.local = true;
+    bundle.instance = instance;
+    bundle.localSource = candidate.sourceLabel;
+    bundle.sha256 = candidate.sha256;
+    bundle.authorized = true;
+    bundle.item = null;
+    return bundle;
+  }
+  async function trialLocal(candidate, stagingDir, existing) {
+    const bundle = localProbe(candidate, stagingDir, existing);
+    const probe = { ...bundle, slot: randomUUID(), trial: true, options: { enabled: true } };
+    const trial = await runtime(probe);
+    retire(trial);
+    return bundle;
+  }
+  async function disableStorePlugin(pluginId) {
+    const storeBundle = registry.get(pluginId);
+    if (storeBundle && !storeBundle.local && storeBundle.item) {
+      const shell = feature(storeBundle);
+      const next = { ...storeBundle.options, enabled: false, search: false };
+      if (next.enabled !== storeBundle.options.enabled) storeBundle.epoch = randomUUID();
+      storage().saveOptions(storeBundle, next);
+      storeBundle.options = next;
+      if (page?.bundle === storeBundle) leave();
+      const entry = runtimes.get(storeBundle.id);
+      if (entry) retire(entry);
+      shell.interrupt();
+      crashes.delete(storeBundle.id);
+      return true;
+    }
+    const item = ledger?.current?.(pluginId);
+    if (item && item.publisherId !== 'official') {
+      const who = { publisherId: item.publisherId, id: item.id };
+      const next = { ...storage().options(who), enabled: false, search: false };
+      storage().saveOptions(who, next);
+      return true;
+    }
+    return false;
+  }
+  async function configureLocal(bundle, shell, message) {
+    const entry = await local.get(bundle.instance);
+    if (!entry) throw denied();
+    const options = bundle.options;
+    const next = { ...options, config: { ...options.config } };
+    if (message.action === 'enable') {
+      if (!entry.authorized || !bundle.authorized) throw fault('FORBIDDEN', '授权已撤销，请重新导入并确认');
+      const blocked = catalog?.reason({ id: entry.pluginId, sha256: entry.sha256 }) || '';
+      if (blocked) throw fault('FORBIDDEN', '插件已封禁：' + blocked);
+      const verified = await local.verify(entry.instance);
+      if (!verified.ok) throw fault('FORBIDDEN', verified.reason);
+      const storeBundle = registry.get(entry.pluginId);
+      if (storeBundle && !storeBundle.local && storeBundle.options?.enabled) {
+        throw fault('FORBIDDEN', '商店同 ID 插件正在启用，请先停用商店版本');
+      }
+      if (!bundle.directory) {
+        const active = registerLocal({ ...entry, authorized: true }, { fresh: false, directory: verified.directory });
+        active.options.enabled = true;
+        active.options.installed = true;
+        storage().saveOptions(active, active.options);
+        return describe(active);
+      }
+      bundle.blocked = blocked;
+      next.enabled = true;
+      next.installed = true;
+    } else if (message.action === 'disable') {
+      next.enabled = false;
+    } else if (message.action === 'config' && typeof message.value === 'boolean' && Object.hasOwn(bundle.manifest.config, message.key)) {
+      next.config = { ...options.config, [message.key]: message.value };
+    } else if (message.action === 'revoke') {
+      await local.revoke(entry.instance);
+      bundle.authorized = false;
+      next.enabled = false;
+    } else if (message.action === 'clear') {
+      next.enabled = false;
+      next.config = Object.fromEntries(Object.entries(bundle.manifest.config).map(([key, item]) => [key, item.default]));
+      storage().clear(bundle);
+      await shared.clearStorageData({ origin: bundle.origin });
+      if (entry.installed === false) {
+        await local.uninstall(entry.instance, { purge: true });
+        registry.delete(bundle.id);
+        return { ...describe(bundle), removed: true };
+      }
+      storage().saveOptions(bundle, next);
+      bundle.options = next;
+      if (page?.bundle === bundle) leave();
+      const entryRun = runtimes.get(bundle.id);
+      if (entryRun) retire(entryRun);
+      shell.interrupt();
+      crashes.delete(bundle.id);
+      return describe(bundle);
+    } else if (message.action === 'uninstall') {
+      const retained = message.clear !== true && storage().usage(bundle) > 0;
+      next.enabled = false;
+      next.installed = false;
+      next.search = false;
+      if (message.clear === true) {
+        storage().clear(bundle);
+        await shared.clearStorageData({ origin: bundle.origin });
+      } else {
+        storage().saveOptions(bundle, next);
+      }
+      if (page?.bundle === bundle) leave();
+      const entryRun = runtimes.get(bundle.id);
+      if (entryRun) retire(entryRun);
+      shell.interrupt();
+      crashes.delete(bundle.id);
+      await local.uninstall(entry.instance, { purge: !retained });
+      bundle.authorized = false;
+      bundle.options = next;
+      if (retained) {
+        const kept = await local.get(entry.instance);
+        const stub = localStub(kept, { blocked: catalog?.reason({ id: kept.pluginId, sha256: kept.sha256 }) || '', installed: false });
+        registry.set(entry.instance, stub);
+        return describe(stub);
+      }
+      registry.delete(bundle.id);
+      return { ...describe(bundle), removed: true };
+    } else throw denied();
+    if (next.enabled !== options.enabled) bundle.epoch = randomUUID();
+    storage().saveOptions(bundle, next);
+    bundle.options = next;
+    if (!next.enabled) {
+      if (page?.bundle === bundle) leave();
+      const entryRun = runtimes.get(bundle.id);
+      if (entryRun) retire(entryRun);
+      shell.interrupt();
+      crashes.delete(bundle.id);
+    }
+    return describe(bundle);
+  }
+
   ipcMain.handle('community:page', (event, message) => respond(message, async () => {
     if (!isMainDocument(event) || closed) throw denied();
     if (message.type === 'cancelSearch') {
@@ -319,6 +546,97 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
       return true;
     }
     if (message.type === 'list') return [...registry.values()].map(describe);
+    if (message.type === 'submissionAuthRequest') return await submissions.auth.requestCode({ email: message.email });
+    if (message.type === 'submissionAuthVerify') return await submissions.auth.verify({ email: message.email, code: message.code });
+    if (message.type === 'submissionAuthSession') return await submissions.auth.session();
+    if (message.type === 'submissionAuthLogout') return await submissions.auth.logout();
+    if (message.type === 'submissionDraftSave') return await submissions.drafts.save({ id: message.id, draft: message.draft });
+    if (message.type === 'submissionDraftList') return await submissions.drafts.list();
+    if (message.type === 'submissionDraftLoad') return await submissions.drafts.load(message.id);
+    if (message.type === 'submissionDraftDelete') return await submissions.drafts.remove(message.id);
+    if (message.type === 'submissionInspect') {
+      const kind = message.kind === 'local' ? 'local' : message.kind === 'zip' ? 'zip' : message.kind === 'folder' ? 'folder' : '';
+      if (!kind) throw fault('BAD_REQUEST', '请选择投稿包来源');
+      if (kind === 'local') return await submissions.inspectSource({ kind, instance: message.instance });
+      let sourcePath = null;
+      if (typeof message.path === 'string' && message.path && process.env.CLIENT_TESTING === '1') {
+        sourcePath = message.path;
+      } else {
+        const picked = await electron.dialog.showOpenDialog(window, kind === 'zip'
+          ? { title: '选择要投稿的插件 ZIP', properties: ['openFile'], filters: [{ name: '插件 ZIP', extensions: ['zip'] }] }
+          : { title: '选择要投稿的插件文件夹', properties: ['openDirectory'] });
+        if (picked.canceled || !picked.filePaths?.[0]) return { status: 'cancelled' };
+        sourcePath = picked.filePaths[0];
+      }
+      return await submissions.inspectSource({ kind, path: sourcePath });
+    }
+    if (message.type === 'submissionCancel') return await submissions.cancelInspect(message.token);
+    if (message.type === 'submissionSubmit') return await submissions.submit(message);
+    if (message.type === 'submissionMy') return await submissions.mySubmissions();
+    if (message.type === 'submissionDetail') return await submissions.submissionDetail(message.id);
+    if (message.type === 'submissionRevise') return await submissions.revise(message);
+    if (message.type === 'submissionWithdraw') return await submissions.withdraw(message.id);
+    if (message.type === 'submissionPrExport') return await submissions.exportPrPackage(message);
+    if (message.type === 'submissionReviewStatus') return await submissions.review.status();
+    if (message.type === 'submissionReviewUnlock') return await submissions.review.unlock({ code: message.code });
+    if (message.type === 'submissionReviewLock') return await submissions.review.lock();
+    if (message.type === 'localInspect') {
+      let sourcePath = null;
+      let kind = message.kind === 'zip' ? 'zip' : 'folder';
+      if (message.kind === 'sample') {
+        const sample = message.sample === 'review-console' ? 'review-console' : 'reading-counter';
+        sourcePath = path.join(root, 'samples', sample);
+        kind = 'folder';
+      } else if (message.kind !== 'folder' && message.kind !== 'zip') {
+        throw fault('BAD_REQUEST', '请选择导入方式');
+      } else if (typeof message.path === 'string' && message.path && process.env.CLIENT_TESTING === '1') {
+        sourcePath = message.path;
+      } else {
+        const picked = await electron.dialog.showOpenDialog(window, kind === 'zip'
+          ? { title: '选择插件 ZIP', properties: ['openFile'], filters: [{ name: '插件 ZIP', extensions: ['zip'] }] }
+          : { title: '选择插件文件夹', properties: ['openDirectory'] });
+        if (picked.canceled || !picked.filePaths?.[0]) return { status: 'cancelled' };
+        sourcePath = picked.filePaths[0];
+      }
+      const reimportOf = typeof message.reimportOf === 'string' && message.reimportOf ? message.reimportOf : null;
+      if (reimportOf && !await local.get(reimportOf)) throw fault('BAD_REQUEST', '原本地插件不存在，请重新选择');
+      return await local.inspect(sourcePath, { kind, reimportOf });
+    }
+    if (message.type === 'localCancel') {
+      await local.cancel(typeof message.token === 'string' ? message.token : '');
+      return true;
+    }
+    if (message.type === 'localConfirm') {
+      const token = typeof message.token === 'string' ? message.token : '';
+      const candidate = local.candidate(token);
+      if (!candidate) throw fault('BAD_REQUEST', '检查结果已过期，请重新选择文件');
+      const keepOldData = message.keepOldData === true;
+      if (candidate.existing && keepOldData && !candidate.dataVersionCompatible) {
+        throw fault('BAD_REQUEST', `新版本数据版本（${candidate.dataVersion}）与当前数据不兼容，只能使用空数据试启动`);
+      }
+      if (candidate.storeConflict?.enabled && message.disableStore !== true) {
+        throw fault('BAD_REQUEST', '商店已启用同 ID 插件，需要确认停用商店版本后再启用本地版本');
+      }
+      let committed;
+      try {
+        committed = await local.confirm(token, {
+          keepOldData,
+          async beforeCommit({ candidate: current, existing, stagingDir }) {
+            try { await trialLocal(current, stagingDir, existing); }
+            catch (error) { throw fault('BAD_REQUEST', '试启动未通过' + (existing ? '，已保留原版本与数据' : '') + '：' + (error?.message || '无法启动')); }
+            if (current.storeConflict) await disableStorePlugin(current.pluginId);
+          },
+        });
+      } catch (error) {
+        throw fault('BAD_REQUEST', error.message || '未能启用该插件');
+      }
+      const bundle = registerLocal(committed.entry, { fresh: true, directory: committed.directory });
+      if (candidate.existing && !committed.unchanged && !keepOldData) {
+        storage().clear(bundle);
+        await shared.clearStorageData({ origin: bundle.origin });
+      }
+      return describe(bundle);
+    }
     if (message.type === 'details') {
       const bundle = registry.get(message.pluginId);
       if (!bundle) throw denied();
@@ -326,7 +644,8 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
       const pid = entry?.contents.getOSProcessId();
       const memoryKB = pid ? electron.app.getAppMetrics().find(m => m.pid === pid)?.memory?.workingSetSize : null;
       return { ...describe(bundle), coldMs: bundle.coldMs ?? null, memoryKB, crashes: crashes.get(bundle.id) || 0,
-        publisherId: bundle.publisherId, audit: ledger?.history(bundle.id) || [], logs: storage().logs(bundle) };
+        publisherId: bundle.publisherId, audit: ledger?.history(bundle.id) || [], logs: storage().logs(bundle),
+        ...(bundle.local ? { localInfo: await local.get(bundle.instance) } : {}) };
     }
     if (['configure', 'search', 'cancel', 'markRead'].includes(message.type)) {
       const bundle = registry.get(message.pluginId);
@@ -338,9 +657,12 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
         return true;
       }
       if (message.type === 'configure') {
+        if (bundle.local) return await configureLocal(bundle, shell, message);
         if (bundle.item && !options.installed && message.action !== 'clear') throw denied();
         const next = { ...options };
         if (message.action === 'enable' && bundle.item) {
+          const localSame = [...registry.values()].find((item) => item.local && item.pluginId === bundle.id && item.options?.enabled);
+          if (localSame) throw fault('FORBIDDEN', '本地同 ID 插件正在启用，请先在插件管理停用本地版本');
           if (bundle.blocked || !options.installed || catalog.reason(bundle.item)) throw denied();
           verifiedRelease(ledger, bundle.item);
           await verifyInstalled(bundle.directory, bundle.item);
@@ -407,6 +729,7 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
       const bundle = registry.get(message.pluginId);
       const target = bundle?.manifest.pages.find((p) => p.id === message.pageId);
       if (!target || !bundle.options?.enabled) throw denied();
+      if (bundle.local && (!bundle.authorized || bundle.tampered || !bundle.directory)) throw denied();
       leave();
       const nonce = randomUUID();
       const src = bundle.origin + '/' + target.entry.split('/').map(encodeURIComponent).join('/') + '?nonce=' + nonce;
@@ -451,6 +774,15 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
     if (!main.isDestroyed()) main.send('community:invalidate', bundle.id);
   }
   function register(bundle, item, fresh) {
+    if (fresh) {
+      for (const other of registry.values()) {
+        if (other.local && other.pluginId === item.id && other.options?.enabled) {
+          other.options = { ...other.options, enabled: false };
+          storage().saveOptions(other, other.options);
+          deactivate(other);
+        }
+      }
+    }
     const previous = registry.get(item.id);
     if (previous) deactivate(previous);
     bundle.item = item;
@@ -474,8 +806,38 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
         register(readCommunityBundle(dir, item.publisherId, item.treeHash), item, false);
       } catch (error) { host.recordLog('error', item.id + ' 未加载，' + error.message); }
     }
+    await local.cleanupStaging().catch(() => {});
+    let entries = [];
+    try { entries = await local.list(); }
+    catch (error) { host.recordLog('error', '本地插件读取失败，' + error.message); return; }
+    for (const entry of entries) {
+      if (entry.integrity === 'uninstalled') {
+        const stub = localStub(entry, { blocked: entry.blocked, installed: false });
+        registry.set(entry.instance, stub);
+        continue;
+      }
+      if (entry.integrity !== 'ok') {
+        const stub = localStub(entry, { tampered: true, blocked: entry.blocked });
+        registry.set(entry.instance, stub);
+        continue;
+      }
+      if (!entry.authorized) {
+        const stub = localStub(entry, { blocked: entry.blocked });
+        registry.set(entry.instance, stub);
+        continue;
+      }
+      try {
+        registerLocal(entry, { fresh: false, directory: entry.directory });
+      } catch (error) {
+        const stub = localStub(entry, { tampered: true, blocked: entry.blocked });
+        registry.set(entry.instance, stub);
+        host.recordLog('error', entry.pluginId + ' 本地实例未加载，' + error.message);
+      }
+    }
   }
   async function checkCandidate(item, dir) {
+    const localSame = [...registry.values()].find((entry) => entry.local && entry.pluginId === item.id && entry.options?.enabled);
+    if (localSame) throw new Error('本地同 ID 插件正在启用，请先在插件管理停用本地版本后再安装商店版本');
     const bundle = readCommunityBundle(dir, item.publisherId, item.treeHash);
     const prior = registry.get(item.id);
     const stored = storage().options(bundle);
@@ -490,8 +852,8 @@ export function createCommunity({ electron, host, root, dataDir, window, isMainD
   }
   function block() {
     for (const bundle of registry.values()) {
-      if (!bundle.item) continue;
-      bundle.blocked = catalog.reason(bundle.item);
+      if (!bundle.item && !bundle.local) continue;
+      bundle.blocked = bundle.local ? (catalog?.reason({ id: bundle.pluginId, sha256: bundle.sha256 }) || '') : catalog.reason(bundle.item);
       if (bundle.blocked && bundle.options.enabled) {
         bundle.options.enabled = false;
         storage().saveOptions(bundle, bundle.options);

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>插件审核台</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <div id="locked" hidden>
+      <h2>本地审核模式未开启</h2>
+      <p id="locked-note">请先在「设置 → 插件商店 → 我的投稿 → 本地审核模式」中开启维护者模式，再刷新本页。</p>
+    </div>
+    <section id="workspace" hidden>
+      <div class="toolbar">
+        <div>
+          <p class="eyebrow">本地模拟审核</p>
+          <h1>收件队列</h1>
+        </div>
+        <label class="filter">状态
+          <select id="status-filter">
+            <option value="">全部</option>
+            <option value="pending_review">待审核</option>
+            <option value="reviewing">审核中</option>
+            <option value="needs_changes">需修改</option>
+            <option value="approved_pending_release">已通过</option>
+            <option value="rejected">已拒绝</option>
+            <option value="withdrawn">已撤回</option>
+          </select>
+        </label>
+      </div>
+      <p id="sync-note" class="muted"></p>
+      <div id="error" class="notice" role="alert" hidden></div>
+      <div id="queue" class="queue"></div>
+      <div id="detail" class="detail" hidden></div>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

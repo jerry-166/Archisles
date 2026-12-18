@@ -1,0 +1,19 @@
+{
+  "id": "review-console",
+  "name": "插件审核台（本地）",
+  "version": "1.0.0",
+  "apiVersion": 2,
+  "author": "Archisles 维护者示例",
+  "description": "维护者本地模拟审核插件：查看本地收件队列、领取修订、记录隔离实测并提交人工决定。",
+  "runtime": "runtime.js",
+  "pages": [
+    { "id": "queue", "title": "插件审核台", "placement": "settings", "entry": "ui/index.html", "order": 90 }
+  ],
+  "commands": [],
+  "permissions": ["ui.toast", "ui.setActions"],
+  "purposes": {
+    "ui.toast": "提交审核决定或刷新后给出简短提示",
+    "ui.setActions": "在页面顶部提供刷新队列按钮"
+  },
+  "reviewerMode": "local-maintainer-pilot"
+}

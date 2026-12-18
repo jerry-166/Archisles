@@ -98,7 +98,7 @@
     applied: ['已投递', 'green'],
     ignored: ['已忽略', '']
   };
-  const DEGREE = { unlimited: '不限学历', bachelor: '本科及以上', master: '硕士及以上', doctor: '博士' };
+  const DEGREE = { unlimited: '不限学历', associate: '大专及以上', bachelor: '本科及以上', master: '硕士及以上', phd: '博士', doctor: '博士' };
   // 与 server/routes.js 的写入白名单一致：状态只认这几项，其余值一律拒绝。
   const EVENT_STATUS_CHOICES = ['pending', 'processed', 'completed', 'declined', 'expired'];
   const POSTING_STATUS_CHOICES = ['pending', 'interested', 'applied', 'ignored'];
@@ -169,7 +169,7 @@
   /** 学习资料：插件快照完整（含目录、公司建议、规则），空则回退到库里的旧索引。 */
   function materialsData() {
     const data = plugin('learning-materials');
-    if (data && Array.isArray(data.materials) && data.materials.length) {
+    if (data && Array.isArray(data.materials)) {
       return { source: 'plugin', ...data, materials: data.materials };
     }
     return {
@@ -182,11 +182,10 @@
   function growthData() {
     const data = plugin('growth-archive');
     const dbFacts = state.growthFacts || [];
-    if (data && Array.isArray(data.history) && (data.history.length || (data.facts || []).length)) {
-      // 足迹以客户端库为准（含 Web 端导入的历史）；插件新增的「成长时刻」补进来。
-      const seen = new Set(dbFacts.map((fact) => fact.id));
-      const extra = (data.facts || []).filter((fact) => fact.type === 'personal.moment' && !seen.has(fact.id));
-      return { source: 'plugin', facts: [...dbFacts, ...extra], history: data.history || [], catalog: data.catalog || [], stats: data.stats || {}, settings: data.settings || { enabled: true, gapDays: 7 }, fault: data.fault || null, sources: data.sources || [] };
+    if (data && Array.isArray(data.history) && (data.history.length || data.recycle?.length || (data.facts || []).length || !dbFacts.length && !state.growthUnlocks?.length)) {
+      const facts = new Map(dbFacts.map(fact => [String(fact.id), fact]));
+      for (const fact of data.facts || []) facts.set(String(fact.id), fact);
+      return { source: 'plugin', facts: [...facts.values()], history: data.history || [], catalog: data.catalog || [], stats: data.stats || {}, settings: data.settings || { enabled: true, gapDays: 7 }, fault: data.fault || null, sources: data.sources || [] };
     }
     return { source: 'db', facts: dbFacts, history: state.growthUnlocks || [], catalog: [], stats: {}, settings: { enabled: true, gapDays: 7 }, fault: null, sources: [] };
   }
@@ -216,6 +215,19 @@
     events: [],
     companies: [],
     postings: [],
+    // 招聘页：来源列表来自 /recruitment/sources（校招库 + 每个微信群），
+    // 列表按当前来源走 /recruitment/postings 在 SQL 里筛选分页，渲染进程只拿一页 + facets。
+    // state.postings 只存「当前页」的行，供行内详情、日期锚点与搜索索引使用，不再全量加载。
+    recruit: {
+      sources: [],
+      sourceId: '',
+      data: null,
+      page: 1,
+      token: 0,
+      views: {},
+      adding: null,
+      chat: null
+    },
     todos: [],
     materials: [],
     growthFacts: [],
@@ -225,8 +237,6 @@
     errors: [],
     calendarByDay: new Map(),
     // 长列表边界：分页与筛选状态放在这里，翻页只重绘列表，不动页面滚动位置
-    postingStatus: null,
-    postingPage: 1,
     companyKeyword: '',
     // 卡片视图自己的筛选，和左侧列表的关键字互不影响
     companyCardKeyword: '',
@@ -237,7 +247,6 @@
     eventStatus: '',
     eventDateFrom: '',
     eventDateTo: '',
-    postingKeyword: '',
     // 邮件 / 资料 / 成长 / 庆祝各自保留一套轻量筛选状态；只影响当前页，不写库
     mailKeyword: '',
     mailScope: 'all',
@@ -277,27 +286,6 @@
     effectPreview: null,
     effectEditingId: null,
     seenUnlocks: null,
-    // 默认只看「保留」的记录：被过滤掉的噪声要在「过滤结果」里主动选才出现，
-    // 与页面副标题「误过滤记录可随时捞回」一致。
-    postingFilterStatus: 'kept',
-    postingDegree: '',
-    postingHasLink: '',
-    postingDateFrom: '',
-    postingDateTo: '',
-    // 招聘页有两个数据源：群里/邮件里抓到的「招聘机会」，和整份「校招库」。
-    // 两者条数差两个数量级，校招库不预加载，切过去再按条件从库里取。
-    recruitSource: 'postings',
-    smaTotal: 0,
-    smaData: null,
-    smaPage: 1,
-    smaKeyword: '',
-    smaDateFrom: '',
-    smaDateTo: '',
-    smaStatus: '',
-    smaBatch: '',
-    smaIndustry: '',
-    smaLocation: '',
-    smaToken: 0,
     // 月历当前显示的月份（YYYY-MM）与选中日期（YYYY-MM-DD）
     calMonth: '',
     calSelected: ''
@@ -361,17 +349,47 @@
     return true;
   }
 
-  /** 招聘列表的筛选：状态、过滤结果、学历、网申链接、关键词、发布时间。 */
-  function matchesPosting(posting, { ignoreStatus = false } = {}) {
-    if (!ignoreStatus && state.postingStatus && posting.status !== state.postingStatus) return false;
-    if (state.postingFilterStatus && (posting.filter_status || '') !== state.postingFilterStatus) return false;
-    if (state.postingDegree && (posting.degree_min || '') !== state.postingDegree) return false;
-    if (state.postingHasLink === 'yes' && !posting.apply_url) return false;
-    if (state.postingHasLink === 'no' && posting.apply_url) return false;
-    if (!inRange(posting.msg_time, state.postingDateFrom, state.postingDateTo)) return false;
-    const keyword = state.postingKeyword.trim().toLowerCase();
-    if (keyword && ![posting.company, posting.position, posting.location, posting.raw_snippet].some((value) => String(value || '').toLowerCase().includes(keyword))) return false;
-    return true;
+  /* ------------------------------ 招聘来源（多来源 + SQL 分页） ------------------------------ */
+
+  const RECRUIT_PAGE_SIZE = 30;
+  const RECRUIT_STATUS_ORDER = [null, 'pending', 'interested', 'applied', 'ignored'];
+  const recruitSource = () => (state.recruit.sources || []).find((item) => item.id === state.recruit.sourceId) || null;
+  const recruitIsSma = (source = recruitSource()) => !!source && (source.adapter === 'sma' || source.kind === 'site');
+  const recruitIsGroup = (source = recruitSource()) => !!source && source.adapter === 'wechat-group';
+  const newRecruitView = () => ({ status: '', filter: 'kept', degree: '', link: '', keyword: '', from: '', to: '', batch: '', industry: '', location: '' });
+  function recruitView(sourceId = state.recruit.sourceId) {
+    if (!state.recruit.views[sourceId]) state.recruit.views[sourceId] = newRecruitView();
+    return state.recruit.views[sourceId];
+  }
+  function resetRecruitView(sourceId = state.recruit.sourceId) {
+    state.recruit.views[sourceId] = newRecruitView();
+    state.recruit.page = 1;
+  }
+  function pickRecruitSource(list) {
+    if (!Array.isArray(list) || !list.length) return '';
+    const preferred = list.find((item) => item.adapter === 'wechat-group' && item.enabled)
+      || list.find((item) => item.id === 'wechat:legacy')
+      || list.find((item) => item.id === 'sma') || list[0];
+    return preferred.id;
+  }
+  /** 把当前来源的筛选串成 /recruitment/postings 的查询参数：筛选与分页都交给 SQL。 */
+  function recruitQuery(sourceId, view) {
+    const source = (state.recruit.sources || []).find((item) => item.id === sourceId);
+    const params = new URLSearchParams({ source: sourceId, page: String(state.recruit.page), size: String(RECRUIT_PAGE_SIZE) });
+    if (view.status) params.set('status', view.status);
+    if (view.keyword.trim()) params.set('keyword', view.keyword.trim());
+    if (view.from) params.set('from', view.from);
+    if (view.to) params.set('to', view.to);
+    if (recruitIsSma(source)) {
+      if (view.batch) params.set('batch', view.batch);
+      if (view.industry) params.set('industry', view.industry);
+      if (view.location) params.set('location', view.location);
+    } else {
+      if (view.filter) params.set('filter', view.filter);
+      if (view.degree) params.set('degree', view.degree);
+      if (view.link) params.set('link', view.link);
+    }
+    return params;
   }
 
   const POSTING_PAGE_SIZE = 30;
@@ -402,7 +420,7 @@
   function ensurePagerHost(page, key) {
     let host = page.querySelector(`[data-live-pager-host="${key}"]`);
     if (host) return host;
-    const legacy = $$('.app-content > div', page).find((node) => node.querySelector('.filter-count') && node.querySelector('.app-actions'));
+    const legacy = $$('.app-content > div:not(.tabs)', page).find((node) => node.querySelector('.filter-count') && node.querySelector('.app-actions'));
     if (legacy) legacy.remove();
     host = document.createElement('div');
     host.dataset.livePagerHost = key;
@@ -417,9 +435,6 @@
   async function load(options = {}) {
     // 每次重拉都从零统计，避免写入后刷新把上一次的读取失败重复累加
     state.errors = [];
-    // 招聘机会一万四千条，只在首次加载、用户手动刷新、或确实改了招聘数据时重拉；
-    // 邮件同步、任务进度这类频繁变更不再顺带把整张表搬一遍。
-    const needPostings = options.full === true || !Array.isArray(state.postings) || !state.postings.length;
     // 插件快照与只读库并行取：插件失败不影响求职数据，只让对应页回退到旧库。
     const snapshotPromise = (typeof bridge.snapshot === 'function'
       ? bridge.snapshot('shell').then(async (snapshot) => {
@@ -433,10 +448,11 @@
         state.dataDir = snapshot.dataDir || '';
         state.pluginMessages = [];
         if (pluginEnabled('mail-workflow')) {
-          // 邮件正文快照刻意不带全量索引：这里按历史分页取一页，够列表与筛选使用。
+          // 分页取回轻量索引，原文仍按需读取。
           try {
             const page = await run('mail-workflow', 'mail.history', { kind: 'messages', limit: 100, page: 0 });
             state.pluginMessages = page.rows || [];
+            state.pluginTotal = page.total;
           } catch { state.pluginMessages = []; }
         }
         return true;
@@ -447,26 +463,25 @@
       ['messages', '/mail/messages?limit=200'],
       ['events', '/events'],
       ['companies', '/companies'],
-      ['postings', '/postings'],
+      ['recruitSources', '/recruitment/sources'],
       ['todos', '/top-todos'],
       ['materials', '/materials'],
       ['growthFacts', '/growth/facts?limit=500'],
       ['growthUnlocks', '/growth/unlocks'],
-      ['sma', '/sma-postings?size=1'],
       ['rules', '/reminder-rules'],
       ['audit', '/reminder-audit']
-    ].filter(([key]) => key !== 'postings' || needPostings);
-    const results = await Promise.all(requests.map(async ([key, path]) => [key, await api(path)]));
+    ];
+    const results = await Promise.all(requests.map(async ([key, path]) => [key, await api(path), path]));
     await snapshotPromise;
-    for (const [key, result] of results) {
+    for (const [key, result, path] of results) {
       if (!result.ok) { state.errors.push(`${path}：${result.error}`); continue; }
       const data = result.data;
+      if (key === 'messages') state.inboxRevision = (state.inboxRevision || 0) + 1;
       if (key === 'mail') state.mail = data;
       else if (key === 'audit') state.audit = data;
-      else if (key === 'sma') {
-        state.smaTotal = data && Number.isFinite(data.total) ? data.total : 0;
-        // 切回「全部」重拉时顺手刷新当前页，避免校招库停在旧筛选结果上
-        if (state.recruitSource === 'sma') state.smaData = data;
+      else if (key === 'recruitSources') {
+        state.recruit.sources = Array.isArray(data) ? data : [];
+        if (!state.recruit.sources.some((item) => item.id === state.recruit.sourceId)) state.recruit.sourceId = pickRecruitSource(state.recruit.sources);
       } else state[key] = Array.isArray(data) ? data : (data && data.rows) || [];
     }
   }
@@ -484,6 +499,19 @@
     $('#dialog-confirm').hidden = hideFooter;
     const closeButton = $('#prototype-dialog .dialog-footer [data-close]');
     if (closeButton) closeButton.hidden = true;
+    const companyInput = dialog.querySelector('[data-apply-company], [data-mail-field="company"], [data-create="company"], [data-single-company]');
+    if (companyInput && pluginEnabled('mail-workflow')) {
+      const options = document.createElement('datalist');
+      options.id = 'known-companies';
+      for (const company of state.companies || []) {
+        const option = document.createElement('option');
+        option.value = company.name;
+        option.label = (company.aliases || []).join(' · ');
+        options.append(option);
+      }
+      companyInput.setAttribute('list', options.id);
+      $('#dialog-body').append(options);
+    }
     if (!dialog.open) dialog.showModal();
   }
 
@@ -526,7 +554,7 @@
   /** 页面由哪个插件提供：停用插件后导航与页面一起隐藏，而不是留着空壳。 */
   const PAGE_PLUGIN = {
     today: 'action-workbench', todos: 'action-workbench', daily: 'action-workbench',
-    timeline: 'mail-workflow', companies: 'mail-workflow', inbox: 'mail-workflow', reminders: 'mail-workflow',
+    timeline: 'mail-workflow', calendar: 'mail-workflow', companies: 'mail-workflow', inbox: 'mail-workflow', reminders: 'mail-workflow',
     recruitment: 'recruitment', materials: 'learning-materials', growth: 'growth-archive', effects: 'celebration'
   };
 
@@ -590,6 +618,12 @@
     for (const job of jobs) {
       entries.push({ id: job.id, pluginId: 'mail-workflow', kind: 'mail', label: '邮箱读取', job, at: job.started_at || job.created_at || job.finished_at });
     }
+    if (pluginEnabled('recruitment')) for (const source of state.recruit.sources) {
+      const sync = source.last_job;
+      if (sync && recruitIsGroup(source)) entries.push({ id: source.id, pluginId: 'recruitment', kind: 'group', label: source.name + ' · 群同步', job: sync, at: sync.finished_at || source.last_sync_at });
+    }
+    const check = pluginEnabled('mail-workflow') && mailPluginData()?.reminderCheck;
+    if (check?.state) entries.push({ id:'reminder', pluginId:'mail-workflow', kind:'reminder', label:'提醒检查', job:check, at:check.finished_at });
     const job = pluginEnabled('recruitment') && state.plugins?.recruitment?.data?.job;
     if (job) entries.push({ id: job.id, pluginId: 'recruitment', kind: 'sma', label: '校招库同步', job, at: job.started_at || job.created_at || job.finished_at });
     return entries.sort((left, right) => {
@@ -627,9 +661,10 @@
   function taskEntryMarkup(task) {
     const { job } = task;
     const status = taskState(job);
-    const canCancel = TASK_RUNNING.has(status) && (task.kind !== 'community' || job.cancelCommand);
+    const canCancel = !['group','reminder'].includes(task.kind) && TASK_RUNNING.has(status) && (task.kind !== 'community' || job.cancelCommand);
     const pct = taskProgress(task);
-    const detail = task.kind === 'community' ? job.detail : task.kind === 'mail'
+    const detail = task.kind === 'group' ? `接收 ${job.pulled || 0} 条 · 待确认 ${job.queued || 0} 条` :
+      task.kind === 'reminder' ? '查看任务及实际投递结果' : task.kind === 'community' ? job.detail : task.kind === 'mail'
       ? `已读取 ${job.scanned ?? 0} 封${mailTaskTotal(job) ? ` / ${mailTaskTotal(job)}` : ''} · 待确认 ${job.pending ?? 0}${job.errors ? ` · ${job.errors} 个错误` : ''}`
       : `已同步 ${job.files_done ?? 0} 个文件 · ${(job.rows ?? 0).toLocaleString('en-US')} 条${job.errors ? ` · ${job.errors} 个错误` : ''}`;
     return `<section class="task-entry" data-live-task-entry="${esc(task.id)}">
@@ -640,7 +675,7 @@
       <div class="task-foot"><span>${canCancel ? '切页不影响进度' : ''}</span>
         ${canCancel
           ? `<button class="btn small ghost" data-live-task-cancel="${esc(task.pluginId)}" data-live-task-id="${esc(task.id)}"${status === 'cancelling' ? ' disabled' : ''}>取消任务</button>`
-          : `<button class="btn small ghost" data-live-task-open="${task.kind === 'community' ? 'community' : task.kind === 'mail' ? 'inbox' : 'recruitment'}" data-plugin-id="${esc(task.pluginId)}">前往查看</button>`}
+          : `<button class="btn small ghost" data-entry-kind="${esc(task.kind)}" data-entry-id="${esc(task.id)}" data-live-task-open="${task.kind === 'community' ? 'community' : task.kind === 'mail' ? 'inbox' : 'recruitment'}" data-plugin-id="${esc(task.pluginId)}">前往查看</button>`}
       </div>
     </section>`;
   }
@@ -658,7 +693,9 @@
       : autoRead.enabled ? `每 ${autoRead.minutes} 分钟${nextAt ? ` · 下次 ${clock(nextAt)}` : ''}` : '已关闭';
     const smaJob = sma.job;
     const smaAt = smaJob ? parse(smaJob.finished_at || smaJob.started_at) : null;
-    const smaText = smaJob
+    const smaText = smaJob?.status === 'failed'
+      ? '同步失败 · ' + (smaJob.error === 'column index out of range' ? '旧版写入失败，请重新同步校招库' : '请在校招库重试并查看运行记录')
+      : smaJob
       ? `${TASK_LABEL[taskState(smaJob)] || '已同步'}${smaAt ? ` · ${monthDay(smaAt)} ${clock(smaAt)}` : ''}${smaJob.rows ? ` · ${Number(smaJob.rows).toLocaleString('en-US')} 条` : ''}`
       : '尚未同步';
     const wechatText = counts && counts.wechat ? `已收录 ${counts.wechat} 条` : '未接入';
@@ -714,7 +751,11 @@
     if (!page) return { kind: 'unavailable' };
     if (page === 'growth') return { kind: 'growth', id };
     if (page === 'todos') return { kind: 'todo', id };
-    if (page === 'timeline') return { kind: 'event', id };
+    if (page === 'timeline') {
+      const key = plugin('mail-workflow')?.events?.find(row => String(row.id) === String(id))?.message_id;
+      const match = key && state.events.find(row => row.message_id === key);
+      return match ? { kind:'event', id:String(match.id) } : { kind:'unavailable' };
+    }
     if (page === 'materials') return { kind: 'material', id };
     if (page === 'recruitment') return { kind: 'posting', id };
     return { kind: 'mail', id };
@@ -823,12 +864,12 @@
       const current = companyIndex.get(key);
       if (current) current.count += 1;
       else companyIndex.set(key, { name, count: 1 });
-      records.push({ type: '招聘', title: posting.company || posting.position, meta: [posting.position, posting.location].filter(Boolean).join(' · '), page: 'recruitment', live: { kind: 'posting', id: String(posting.id) } });
+      records.push({ type: recruitIsSma() ? '校招库' : '招聘', title: posting.company || posting.position, meta: [posting.position, posting.location].filter(Boolean).join(' · '), page: 'recruitment', live: { kind: 'indexed', table: recruitIsSma() ? 'sma' : 'posting', id: String(posting.id), source: posting.source_id || state.recruit.sourceId } });
     }
     const knownCompanies = new Set((state.companies || []).map((company) => String(company.name || '').toLowerCase()));
     for (const group of companyIndex.values()) {
       if (knownCompanies.has(group.name.toLowerCase())) continue;
-      records.push({ type: '公司', title: group.name, meta: `招聘机会 · ${group.count} 条`, page: 'recruitment', live: { kind: 'postingCompany', name: group.name } });
+      records.push({ type: '公司', title: group.name, meta: `招聘机会 · ${group.count} 条`, page: 'recruitment', live: { kind: 'postingCompany', name: group.name, source: state.recruit.sourceId } });
     }
     // 停用/卸载的插件不应把历史页面继续暴露在搜索里；数据仍保留，重新启用后可再次搜到。
     const seen = new Set();
@@ -896,24 +937,33 @@
         return;
       }
       if (live.kind === 'postingCompany') {
-        state.recruitSource = 'postings';
-        state.postingKeyword = live.name;
-        state.postingStatus = null; state.postingFilterStatus = ''; state.postingDegree = ''; state.postingHasLink = ''; state.postingDateFrom = ''; state.postingDateTo = ''; state.postingPage = 1;
-        renderRecruitment();
-        setTimeout(() => flashLiveNode('#page-recruitment [data-live-posting-row]'), 70);
+        if (live.source && state.recruit.sources.some((item) => item.id === live.source)) state.recruit.sourceId = live.source;
+        resetRecruitView();
+        recruitView().keyword = live.name;
+        void renderRecruitment();
+        setTimeout(() => flashLiveNode('#page-recruitment [data-live-posting-row]'), 160);
+        return;
+      }
+      if (live.kind === 'indexed') {
+        void api('/opportunity?kind=' + live.table + '&id=' + encodeURIComponent(live.id)).then(result => {
+          if (!result.ok || !result.data) return toast('招聘记录已变化，请刷新',true);
+          if (live.table === 'sma') openSmaDialog(live.id, result.data);
+          else void openPostingDialog(live.id, result.data);
+        });
         return;
       }
       if (live.kind === 'posting') {
+        if (live.source && state.recruit.sources.some((item) => item.id === live.source)) state.recruit.sourceId = live.source;
+        resetRecruitView();
         const posting = (state.postings || []).find((item) => String(item.id) === String(live.id));
-        state.recruitSource = 'postings';
-        state.postingKeyword = posting?.company || '';
-        state.postingStatus = null; state.postingFilterStatus = ''; state.postingDegree = ''; state.postingHasLink = ''; state.postingDateFrom = ''; state.postingDateTo = ''; state.postingPage = 1;
-        renderRecruitment();
-        setTimeout(() => {
-          const row = $(`#page-recruitment [data-live-posting-row="${live.id}"]`);
-          if (row) { row.classList.add('jump-highlight'); row.scrollIntoView({ block: 'center', behavior: 'smooth' }); setTimeout(() => row.classList.remove('jump-highlight'), 2000); }
-          else openPostingDialog(live.id);
-        }, 70);
+        recruitView().keyword = posting?.company || '';
+        void renderRecruitment().then(() => {
+          setTimeout(() => {
+            const row = $(`#page-recruitment [data-live-posting-row="${live.id}"]`);
+            if (row) { row.classList.add('jump-highlight'); row.scrollIntoView({ block: 'center', behavior: 'smooth' }); setTimeout(() => row.classList.remove('jump-highlight'), 2000); }
+            else void openPostingDialog(live.id);
+          }, 80);
+        });
         return;
       }
       if (live.kind === 'event') {
@@ -931,13 +981,42 @@
 
   function openLiveNotification(item) {
     if (!item?.live) return;
+    if (item.live.kind === 'unavailable') { toast('来源已删除或插件已停用，通知仍保留'); return; }
     const page = item.page;
     if (!page) { toast('该通知没有可用的目标页面'); return; }
-    if (page !== 'community' && !pluginEnabled(item.pluginId)) { toast('插件已停用，可在插件管理中重新启用'); return; }
+    if (page !== 'community' && !pluginEnabled(item.pluginId)) { toast('插件已停用，可在插件中心中重新启用'); return; }
     if (page === 'settings') { livePage(page); return; }
     openLiveSearchResult({ page, live: item.live });
   }
 
+
+  const routeFilters = {
+    inbox: /^mail(Keyword|Scope|Status|Date|Pending)|^historyPage$/, timeline: /^event/, calendar: /^cal/,
+    reminders: /^reminder/, materials: /^material/, companies: /^company|^archivedOnly|^selectedCompany/,
+    settings: /^settingsTab$/, growth: /^growth/, effects: /^effectsTab$/
+  };
+  window.routeState = {
+    save(id) {
+      if (id === 'recruitment') {
+        const { sourceId, page, views } = state.recruit;
+        return structuredClone({ sourceId, page, views });
+      }
+      return Object.fromEntries(Object.entries(state).filter(([key,value]) => routeFilters[id]?.test(key) && ['string','boolean','number'].includes(typeof value)));
+    },
+    async restore(id, filters) {
+      if (!filters || pluginDisabled(PAGE_PLUGIN[id])) return;
+      if (id === 'recruitment') {
+        if (state.recruit.sources.some(s => s.id === filters.sourceId)) Object.assign(state.recruit, structuredClone(filters));
+        return renderRecruitment();
+      }
+      if (id === 'inbox') state.historyFilter = JSON.stringify([filters.mailKeyword?.trim().toLowerCase(), filters.mailStatus, filters.mailScope, filters.mailDateFrom, filters.mailDateTo]);
+      Object.assign(state, filters);
+      const render = { inbox: renderInbox, timeline: renderTimeline, calendar: renderCalendar, companies: renderCompanies,
+        settings: renderSettings, growth: renderGrowth, materials: renderMaterials, reminders: renderReminders }[id];
+      if (render) await render();
+      if (id === 'inbox') await state.inboxReady;
+    }
+  };
 
   function renderAll() {
     renderInbox(); renderToday(); renderTimeline(); renderCalendar(); renderCompanies();
@@ -961,7 +1040,9 @@
     if (fresh.length) {
       const effect = (celebrationData().effects || []).find((row) => row.id === (celebrationData().selected || {}).module);
       if (effect) {
-        const moment = (growthData().history || []).find((row) => row.key === fresh[0]);
+        const moments = (growthData().history || []).filter(row => fresh.includes(row.key));
+        const moment = moments[0];
+        if (moments.length > 1) toast('新成就 · ' + moments.map(row => row.title).join('、'));
         playCelebration('module', effect, { achievement: moment?.title || moment?.name || '' });
       }
     }
@@ -987,12 +1068,125 @@
 
   /** 取一封邮件的完整内容：插件优先（它才有 records 与最新候选），库里只做回退。 */
   async function readMailMessage(id) {
-    if (pluginEnabled('mail-workflow')) {
+    const local = String(id).startsWith('local::');
+    if (local) id = String(id).slice(7);
+    if (!local && pluginEnabled('mail-workflow') && mailData().source === 'plugin') {
       try { return await run('mail-workflow', 'mail.message', { id: String(id) }); } catch { /* 回退到只读库 */ }
     }
     const result = await api(`/mail/messages/${encodeURIComponent(id)}`);
     if (!result.ok) throw new Error(result.error);
+    return { ...result.data, localOnly: true };
+  }
+
+  async function resolveMessage(mail, payload) {
+    if (!mail.localOnly) return run('mail-workflow', 'mail.resolve', payload);
+    const result = await bridge.write('mail.local.resolve', { id: String(payload.id).replace(/^local::/, ''), patch: payload.patch, acceptMissingPosition: payload.acceptMissingPosition });
+    if (!result.ok) throw new Error(result.error);
     return result.data;
+  }
+
+  async function evaluateBatch(kind, button) {
+    const entries = kind === 'chat' ? state.recruit.chat?.data?.messages || [] : state.inboxResult?.rows || [];
+    if (!entries.length) return toast('本页暂无可分析的文本');
+    if (!confirm('对当前页 ' + entries.length + ' 条记录逐条调用本机模型？仅展示差异，不自动归档或保存原文。')) return;
+    const panel = document.createElement('details');
+    panel.open = true;
+    panel.className = 'analysis-review';
+    const summary = document.createElement('summary');
+    panel.append(summary);
+    const anchor = button.closest('.app-page-head') || button.closest('.app-actions,.filter-row');
+    if (anchor?.nextElementSibling?.matches('.analysis-review')) anchor.nextElementSibling.remove();
+    anchor?.after(panel);
+    if (!panel.isConnected) button.after(panel);
+    let stopped = false, ok = 0, compared = 0, missing = 0, failed = 0;
+    button.textContent = '停止评估';
+    button.onclick = () => { stopped = true; button.disabled = true; };
+    button.dataset.running = '1';
+    const started = Date.now();
+    for (const [index, entry] of entries.entries()) {
+      if (stopped || !panel.isConnected || !button.isConnected) break;
+      summary.textContent = '正在核对 ' + (index+1) + ' / ' + entries.length;
+      const line = document.createElement('div');
+      try {
+        const item = kind === 'mail' ? await readMailMessage(entry.id) : entry;
+        const source = kind === 'mail' ? [item.subject,item.body].filter(Boolean).join('\n') : recruitChatMessageText(item);
+        const result = await bridge.localExtraction(kind,source.slice(0,4000));
+        const reference = kind === 'mail' ? (item.candidate?.records?.length ? item.candidate.records : [item.candidate || {}]) :
+          (await api('/analysis-reference?' + new URLSearchParams({ sourceId: state.recruit.chat.sourceId, serverId: item.server_id }))).data || [];
+        const fields = kind === 'mail' ? ['company','position','location'] : ['company','position','location','apply_url'];
+        const norm = value => String(value || '').trim().toLowerCase();
+        const differences = [];
+        const remaining = [...result.items];
+        for (const row of reference) {
+          const match = remaining.findIndex(pred => norm(pred.company) === norm(row.company) && norm(pred.position) === norm(row.position));
+          const suggestion = match >= 0 ? remaining.splice(match,1)[0] : remaining.shift();
+          for (const key of fields) {
+            if (!row[key]) continue;
+            compared++;
+            if (norm(row[key]) === norm(suggestion?.[key])) ok++;
+            else differences.push(row[key] + ' → ' + (suggestion?.[key] || '未提取'));
+          }
+        }
+        const hasRef = reference.some(row => fields.some(key => row[key]));
+        if (!hasRef) missing++;
+        line.textContent = (index+1) + ' · ' + (item.subject || item.title || '群消息') + ' · ' +
+          (!hasRef ? '无规则对照' : differences.join('，') || '已有字段一致') + ' · 提取 ' + result.items.length + ' 项' + (remaining.length ? '，另有 ' + remaining.length + ' 项待核对' : '');
+      } catch (error) {
+        failed++;
+        line.textContent = (index+1) + ' · ' + error.message;
+        if (/未启动|模型不可用|超时/.test(error.message)) stopped = true;
+      }
+      panel.append(line);
+    }
+    summary.textContent = (stopped ? '已停止 · ' : '') + '已有字段一致 ' + ok + '/' + compared + ' · 无对照 ' + missing + ' · 失败 ' + failed + ' · ' + Math.round((Date.now()-started)/1000) + ' 秒。对照值未经人工标注';
+    button.disabled = false;
+    button.textContent = kind === 'mail' ? '评估邮件页' : '评估本页';
+    button.onclick = null;
+    delete button.dataset.running;
+  }
+
+  function attachAnalysis(host, kind, source, context) {
+    if (!host || !source?.trim()) return;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'local-analysis';
+    const button = document.createElement('button');
+    button.className = 'btn small ghost';
+    button.textContent = kind === 'mail' ? '本地影子预测' : '本地 AI 提取';
+    const output = document.createElement('div');
+    output.setAttribute('role', 'status');
+    wrapper.append(button, output);
+    host.append(wrapper);
+    button.onclick = async () => {
+      button.disabled = true;
+      output.textContent = '本地分析中，原有记录保持不变…';
+      try {
+        const result = await bridge.localExtraction(kind, source.slice(0, 4000));
+        const rows = result.items.map(item => {
+          const fields = [item.action, item.company, item.position, item.batch, item.location, item.time].filter(Boolean);
+          return [fields.join(' · '), item.apply_url, item.evidence && '原句　' + item.evidence,
+            item.rejected.length ? '已过滤无依据字段，需核对' : ''].filter(Boolean).join('\n');
+        });
+        output.textContent = (rows.join('\n\n') || '未识别出可靠条目，请人工核对') +
+          '\n' + result.model + (result.truncated ? ' · 只分析前 3500 字' : '') + ' · 仅供对照，未写入';
+        for (const item of result.items) {
+          if (!item.company || (kind === 'chat' && (!item.position || item.action !== '招聘'))) continue;
+          if (kind === 'mail' && (item.rejected.length || context.state !== 'pending' || context.candidate?.records?.length)) continue;
+          const next = document.createElement('button');
+          next.className = 'btn small';
+          next.textContent = (kind === 'chat' ? '加入待确认 · ' : '带入核对表 · ') + item.company + ' ' + item.position;
+          next.onclick = async () => {
+            if (kind === 'mail') { await openMailReviewDialog(context.messageId, item); return; }
+            next.disabled = true;
+            const saved = await bridge.write('analysis.candidate', { sourceId: context.sourceId, serverId: context.server_id, fetchedAt: context.fetched_at, item });
+            if (!saved.ok) { next.disabled = false; toast(saved.error,true); return; }
+            next.textContent = saved.data.existing ? '已存在，未重复添加' : '已加入待确认';
+            await reloadRecruitment();
+          };
+          output.append(document.createElement('br'), next);
+        }
+      } catch (error) { output.textContent = error.message; }
+      finally { button.disabled = false; }
+    };
   }
 
   async function openMailDialog(messageId) {
@@ -1033,26 +1227,31 @@
           <span class="filter-count">核对后可生成日程；忽略只处理这封邮件，不删除原文。</span>
           <span class="spacer"></span>
           ${btn('忽略这封', 'small ghost', `data-live-mail-ignore="${esc(messageId)}"`)}
-          ${btn('核对并写入', 'small primary', `data-live-mail-review="${esc(messageId)}"`)}
+          ${btn('核对邮件', 'small primary', `data-live-mail-review="${esc(messageId)}"`)}
           ${btn('关闭', 'small ghost', 'data-live-close')}
         </div>` : `<div class="app-actions" style="margin-top:12px"><span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}</div>`}`
     });
+    attachAnalysis($('#dialog-body .reading-preview'), 'mail', [mail.subject, mail.body].filter(Boolean).join('\n'), { ...mail, messageId });
   }
 
   /** 邮件核对：把候选字段变成可编辑表单；多安排邮件先选一项再核对。 */
-  async function openMailReviewDialog(messageId) {
+  async function openMailReviewDialog(messageId, suggestion) {
     let mail;
     try { mail = await readMailMessage(messageId); }
     catch (error) { toast(error.message, true); return; }
-    const candidate = mail.candidate || {};
-    const records = Array.isArray(candidate.records) ? candidate.records.slice() : [];
+    const candidate = { ...(mail.candidate || {}) };
+    if (suggestion && !candidate.records?.length) {
+      for (const key of ['company','position','location']) if (suggestion[key]) candidate[key] = suggestion[key];
+    }
+    const pending = mailData().pending?.find(row => String(row.id) === String(messageId))?.pending_candidates;
+    const records = Array.isArray(candidate.records) ? (pending || candidate.records).slice() : [];
     const items = records.length ? records : [candidate];
     let index = 0;
     const render = () => {
       const item = items[index];
       const type = typeOf(item.event_type);
       openDialog({
-        title: `核对：${mail.subject || '（无主题）'}`,
+        title: `核对邮件 · ${mail.subject || '（无主题）'}`,
         desc: records.length ? `第 ${index + 1} / ${records.length} 项安排 · 其余项处理后会继续留在待确认` : '修改提取结果后写入日程；留空表示沿用原提取值',
         hideFooter: true,
         body: `
@@ -1060,7 +1259,7 @@
           <div class="dialog-notice">${esc(item.action || candidate.action || '')}${item.ambiguous ? ' · 提取结果有歧义，请重点核对时间与岗位' : ''}</div>
           <div class="form-grid" style="margin-top:10px">
             <label class="form-field"><span>公司 *</span><input data-mail-field="company" value="${esc(item.company || '')}"></label>
-            <label class="form-field"><span>岗位</span><input data-mail-field="position" value="${esc(item.position || '')}"></label>
+            <label class="form-field"><span>岗位（未注明可留空）</span><input data-mail-field="position" value="${esc(item.position || '')}"></label>
             <label class="form-field"><span>安排类型</span><select data-mail-field="event_type">${optionsOf(['interview', 'written_test', 'assessment', 'offer'], item.event_type || 'interview', (value) => typeOf(value).label)}</select></label>
             <label class="form-field"><span>开始时间</span><input type="datetime-local" data-mail-field="starts_at" value="${esc(localInput(item.starts_at))}"></label>
             <label class="form-field"><span>结束时间</span><input type="datetime-local" data-mail-field="ends_at" value="${esc(localInput(item.ends_at))}"></label>
@@ -1087,6 +1286,7 @@
     const handler = async (event) => {
       const dialog = $('#prototype-dialog');
       if (!dialog || !dialog.open) return;
+      if (!dialog.querySelector('[data-live-mail-ignore-item]')) return;
       const ignoreAll = event.target.closest('[data-live-mail-ignore]');
       const ignoreItem = event.target.closest('[data-live-mail-ignore-item]');
       const confirmItem = event.target.closest('[data-live-mail-confirm-item]');
@@ -1099,7 +1299,7 @@
       if (ignoreAll || ignoreItem) {
         payload.patch.ignore = true;
         try {
-          await run('mail-workflow', 'mail.resolve', payload);
+          await resolveMessage(mail, payload);
           toast('已忽略，原文仍保留');
           closeDialog();
           await refreshPluginViews();
@@ -1115,8 +1315,13 @@
       }
       if (payload.patch.starts_at && payload.patch.ends_at && Date.parse(payload.patch.ends_at) < Date.parse(payload.patch.starts_at)) { toast('结束时间不能早于开始时间', true); return; }
       try {
-        await run('mail-workflow', 'mail.resolve', payload);
-        toast('已核对并写入日程');
+        payload.acceptMissingPosition = !payload.patch.position && !item.position;
+        const outcome = await resolveMessage(mail, payload);
+        if (outcome?.reviewState === 'pending') {
+          toast(outcome.reviewReason || '仍需补充信息', true);
+          return;
+        }
+        toast(outcome?.state === 'pending' ? '本项已核对，同封邮件仍有待处理安排' : '已核对并归档');
         closeDialog();
         await refreshPluginViews();
       } catch (error) { toast(error.message, true); }
@@ -1156,11 +1361,13 @@
           ${field('动作类型', event.action_kind || '无')}
         </div>
         <div class="form-grid" style="margin-top:10px">
+          ${event.event_type === 'interview' ? `<label class="form-field"><span>确认面试轮次</span><select data-confirm-stage="${esc(event.id)}">${optionsOf(['', 'first', 'second', 'hr'], event.confirmedStage || '', value => ({ '': '待确认', first: '一面', second: '二面', hr: 'HR 面' })[value])}</select></label>` : ''}
           <label class="form-field"><span>跟进状态</span><select data-live-event-status="${esc(event.id)}">${optionsOf(EVENT_STATUS_CHOICES, event.status, (value) => statusOf(value)[0])}</select></label>
         </div>
         <div class="app-actions" style="margin-top:10px;flex-wrap:wrap">
-          ${btn(event.time_verified ? '撤销时间确认' : '时间识别正确', 'small ghost', `data-live-event-act="verify" data-live-event-id="${esc(event.id)}"`)}
-          ${btn('核对时间', 'small ghost', `data-live-event-act="time" data-live-event-id="${esc(event.id)}"`)}
+          ${prepareTask('添加准备事项', '准备 · ' + event.company + ' ' + (event.position || '') + ' ' + typeOf(event.event_type).label, 'event', event.id)}
+           ${btn(event.time_verified ? (startsAt ? '撤销时间确认' : '移回待定列表') : startsAt ? '确认时间无误' : '暂不安排时间', 'small ghost', `data-live-event-act="verify" data-live-event-id="${esc(event.id)}"`)}
+          ${btn(startsAt ? '修改时间' : '填写时间', 'small ghost', `data-live-event-act="time" data-live-event-id="${esc(event.id)}"`)}
           ${btn('删除日程', 'small ghost', `data-live-event-act="delete" data-live-event-id="${esc(event.id)}"`)}
         </div>
         ${actions.length ? `<div class="chips" style="margin-top:10px">${actions.map((item) => tag(typeof item === 'string' ? item : JSON.stringify(item), 'blue')).join('')}</div>` : ''}
@@ -1176,8 +1383,8 @@
   /** 核对时间：留空即「时间待定」；保存后同时置人工改与已确认，重读邮件不会覆盖。 */
   function openEventTimeDialog(event) {
     openDialog({
-      title: `${event.company} · 核对时间`,
-      desc: '留空表示时间待定；保存后视为已确认。',
+      title: `${event.company} · ${parse(event.start_time) ? '修改时间' : '填写时间'}`,
+      desc: '填写开始时间后，安排会显示在时间线和月历。开始时间留空则收进「时间待定」下的「暂未定时」。',
       hideFooter: true,
       body: `
         <div class="form-grid">
@@ -1370,15 +1577,19 @@
     } catch (error) { toast(error.message, true); }
   }
 
-  async function openPostingDialog(postingId) {
-    const posting = state.postings.find((item) => String(item.id) === String(postingId));
-    if (!posting) return;
+  async function openPostingDialog(postingId, source) {
+    const posting = source || (state.postings || []).find((item) => String(item.id) === String(postingId));
+    if (!posting) { toast('这条招聘记录不在当前页，可搜索公司名重新定位', true); return; }
     const status = POSTING_STATUS[posting.status] || [posting.status || '未标注', ''];
     const published = parse(posting.msg_time);
+    const sourceUrl = posting.extras?.source_url || '';
+    const confidence = Number(posting.confidence);
+    const sessionAt = parse(posting.info_session_time);
     openDialog({
       title: posting.company || '（无公司）',
       desc: `${posting.position || '岗位未提取'} · ${published ? `${fullDay(published)} 发布` : '发布时间未知'}`,
       body: `
+        ${roleAction(posting)}${prepareTask('准备投递', '准备投递 · ' + posting.company + ' ' + (posting.position || ''), 'posting', posting.id)}
         <div class="form-grid">
           ${field('公司', posting.company)}
           ${field('岗位', posting.position)}
@@ -1386,19 +1597,20 @@
           ${field('学历', DEGREE[posting.degree_min] || posting.degree_min || '未标注')}
           ${field('地区', posting.location)}
           ${field('专业要求', posting.major_requirement)}
+          ${field('宣讲/笔试时间', sessionAt ? `${fullDay(sessionAt)} ${clock(sessionAt)}` : '')}
           ${field('筛选结果', filterStatusLabel(posting.filter_status))}
+          ${field('抽取置信度', Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%（${confidence >= 0.85 ? '高' : confidence >= 0.7 ? '中' : '低'}）` : '未记录')}
           ${field('来源', posting.sender, true)}
-        </div>
-        <div class="form-grid" style="margin-top:10px">
-          <label class="form-field"><span>跟进状态</span><select data-live-posting-status="${esc(posting.id)}">${optionsOf(POSTING_STATUS_CHOICES, posting.status, (value) => (POSTING_STATUS[value] || [value])[0])}</select></label>
         </div>
         ${posting.filter_status && posting.filter_status !== 'kept' ? `<div class="app-actions" style="margin-top:10px">${btn('手动捞回', 'small ghost', `data-live-posting-recover="${esc(posting.id)}"`)}</div>` : ''}
         <div class="reading-preview" style="padding:0;margin-top:12px">
           <h3>原文摘要</h3>
           <p style="white-space:pre-wrap">${esc(posting.raw_snippet || '（无摘要）')}</p>
-          ${posting.apply_url ? `<p style="font-size:10px"><button class="source-link" data-live-open-url="${esc(posting.apply_url)}">打开网申链接 →</button></p>` : ''}
+          ${posting.apply_url ? `<p style="font-size:10px"><button class="source-link" data-live-open-url="${esc(posting.apply_url)}" data-apply-kind="posting" data-apply-id="${esc(posting.id)}">打开网申链接 →</button></p>` : ''}
+          ${sourceUrl && sourceUrl !== posting.apply_url ? `<p style="font-size:10px"><button class="source-link" data-live-open-url="${esc(sourceUrl)}">打开来源链接 →</button></p>` : ''}
         </div>`
     });
+    bindRoleAction('posting', posting);
   }
 
   /* ------------------------------ 行结构 ------------------------------ */
@@ -1408,7 +1620,7 @@
     const received = parse(item.received_at);
     const type = typeOf(candidate.event_type);
     const count = Array.isArray(item.pending_candidates) ? item.pending_candidates.length : 1;
-    return `<div class="list-row"><span class="mail-unread"></span><div class="row-main"><div class="row-title"><span>${esc(item.subject || '（无主题）')}</span>${tag('待确认', 'red')}${count > 1 ? tag(`${count} 项`, 'amber') : ''}</div><div class="row-meta"><span>${esc(candidate.company || '公司待确认')}</span><span>${esc(candidate.position || '岗位待确认')}</span><span>${esc(type.label)}</span><span>${esc(item.reason || '')}</span></div></div><span class="date-cell">${received ? monthDay(received) : ''}</span><div class="row-actions">${btn('查看原文', 'small ghost', `data-live-mail="${esc(item.id)}"`)}${btn('核对', 'small primary', `data-live-mail-review="${esc(item.id)}"`)}</div></div>`;
+    return `<div class="list-row"><span class="mail-unread"></span><div class="row-main"><div class="row-title"><span>${esc(item.subject || '（无主题）')}</span>${tag('待确认', 'red')}${count > 1 ? tag(`${count} 项`, 'amber') : ''}</div><div class="row-meta"><span>${esc(candidate.company || '公司待确认')}</span><span>${esc(candidate.position || '岗位待确认')}</span><span>${esc(type.label)}</span><span>${esc(item.reason || '')}</span></div></div><span class="date-cell">${received ? monthDay(received) : ''}</span><div class="row-actions">${btn('查看原文', 'small ghost', `data-live-mail="${esc(item.id)}"`)}${btn('核对邮件', 'small primary', `data-live-mail-review="${esc(item.id)}"`)}</div></div>`;
   }
 
   /** 今日页右栏很窄，用公司名当标题、岗位与类型当副标题，避免长主题折成三行。 */
@@ -1424,7 +1636,7 @@
     const pending = row.state === 'pending';
     const ignored = ['ignored', 'self_sent_filtered'].includes(row.state);
     const label = row.state === 'resolved' ? '已归档' : row.state === 'pending' ? '待确认' : ignored ? '已忽略' : (row.state || '');
-    return `<div class="list-row" data-live-message-row="${esc(row.id)}"><div class="row-main"><div class="row-title"><span>${esc(row.subject || '（无主题）')}</span>${pending ? tag('待确认', 'red') : tag(label, ignored ? '' : 'green')}</div><div class="row-meta"><span>${esc(row.company || candidate.company || '公司未归档')}</span><span>${esc(candidate.position || '')}</span><span>${esc(typeOf(candidate.event_type).label)}</span><span>${esc(candidate.action || '')}</span></div></div><span class="date-cell">${received ? `${monthDay(received)} ${clock(received)}` : ''}</span><div class="row-actions">${btn('查看原文', 'small ghost', `data-live-mail="${esc(row.id)}"`)}${pending ? btn('核对', 'small primary', `data-live-mail-review="${esc(row.id)}"`) : ''}</div></div>`;
+    return `<div class="list-row" data-live-message-row="${esc(row.id)}"><div class="row-main"><div class="row-title"><span>${esc(row.subject || '（无主题）')}</span>${pending ? tag('待确认', 'red') : tag(label, ignored ? '' : 'green')}</div><div class="row-meta"><span>${esc(row.company || candidate.company || '公司未归档')}</span><span>${esc(candidate.position || '')}</span><span>${esc(typeOf(candidate.event_type).label)}</span><span>${esc(candidate.action || '')}</span></div></div><span class="date-cell">${received ? `${monthDay(received)} ${clock(received)}` : ''}</span><div class="row-actions">${btn('查看原文', 'small ghost', `data-live-mail="${esc(row.id)}"`)}${pending ? btn('核对邮件', 'small primary', `data-live-mail-review="${esc(row.id)}"`) : ''}</div></div>`;
   }
 
   function agendaItem(event) {
@@ -1445,7 +1657,7 @@
 
   function undatedRow(event) {
     const type = typeOf(event.event_type);
-    return `<div class="list-row"><div class="type-square" style="background:${type.soft};color:${type.ink}">${icon('clock', 14)}</div><div class="row-main"><div class="row-title"><span>${esc(event.company)} · ${esc(event.position || type.label)}</span>${tag('时间待定', 'amber')}</div><div class="row-meta"><span>${esc(type.label)}</span><span>${esc(event.location || '地点未记录')}</span></div></div><div class="row-actions">${btn('详情', 'small ghost', `data-live-event="${esc(event.id)}"`)}</div></div>`;
+    return `<div class="list-row"><div class="type-square" style="background:${type.soft};color:${type.ink}">${icon('clock', 14)}</div><div class="row-main"><div class="row-title"><span>${esc(event.company)} · ${esc(event.position || type.label)}</span>${event.time_verified ? tag('暂未定时', '') : tag('时间待定', 'amber')}</div><div class="row-meta"><span>${esc(type.label)}</span><span>${esc(event.location || '地点未记录')}</span></div></div><div class="row-actions">${btn('详情', 'small ghost', `data-live-event="${esc(event.id)}"`)}</div></div>`;
   }
 
   function companyEvent(event) {
@@ -1461,6 +1673,8 @@
     const page = $('#page-inbox');
     if (!page) return;
     const data = mailData();
+    const tools = $('.app-page-head .app-actions', page);
+    if (tools && !tools.querySelector('[data-import-source]')) tools.insertAdjacentHTML('afterbegin', '<button class="btn small ghost" data-batch-ai="mail">评估邮件页</button><button class="btn small" data-import-source="mail">导入邮件</button>');
     const pending = data.pending || [];
     const messages = data.messages || [];
     const jobs = data.jobs || [];
@@ -1473,8 +1687,8 @@
     if (sync) {
       const latest = jobs[0];
       sync.textContent = data.source === 'plugin'
-        ? (latest ? `自动读取${data.settings.autoSync ? '已开启' : '未开启'} · 最近 ${monthDay(parse(latest.finished_at || latest.started_at) || new Date())} ${latest.state === 'completed' ? '成功' : latest.state}` : `插件邮件 ${messages.length} 封 · 暂无读取任务`)
-        : `本地邮件库 ${messages.length} 封 · 未接入插件，读取记录不可用`;
+        ? (latest ? `自动读取${data.settings.autoSync ? '已开启' : '未开启'} · 最近 ${monthDay(parse(latest.finished_at || latest.started_at) || new Date())} ${latest.state === 'completed' ? '成功' : latest.state}` : `插件邮件 ${data.messageCount || state.pluginTotal || messages.length} 封 · 暂无读取任务`)
+        : `本地邮件库 · 未接入插件，读取记录不可用`;
     }
 
     // 待确认：只展示需要处理的信息；筛选只作用于本列表，不影响全部邮件。
@@ -1500,17 +1714,41 @@
     const allPanel = $('[data-view-panel="all"]', page);
     if (allPanel) {
       const keyword = state.mailKeyword.trim().toLowerCase();
-      const rows = messages.filter((row) => {
-        const candidate = row.candidate || {};
-        if (state.mailStatus && row.state !== state.mailStatus) return false;
-        if (state.mailScope === 'relevant' && !['pending', 'resolved'].includes(row.state)) return false;
-        if (state.mailScope === 'noise' && ['pending', 'resolved'].includes(row.state)) return false;
-        if (!inRange(row.received_at, state.mailDateFrom, state.mailDateTo)) return false;
-        return !keyword || [row.subject, row.sender, row.company, candidate.company, candidate.position].some((value) => String(value || '').toLowerCase().includes(keyword));
-      });
+      const filterKey = JSON.stringify([keyword, state.mailStatus, state.mailScope, state.mailDateFrom, state.mailDateTo]);
+      if (state.historyFilter !== filterKey) { state.historyFilter = filterKey; state.historyPage = 0; }
+      const request = new URLSearchParams({ q: keyword, status: state.mailStatus, scope: state.mailScope,
+        page: state.historyPage || 0, plugin: pluginEnabled('mail-workflow') ? 1 : 0 });
+      if (state.mailDateFrom) request.set('from', new Date(state.mailDateFrom + 'T00:00:00').toISOString());
+      if (state.mailDateTo) {
+        const end = new Date(state.mailDateTo + 'T00:00:00');
+        end.setDate(end.getDate() + 1);
+        request.set('to', end.toISOString());
+      }
+      const key = state.inboxRevision + ':' + request;
+      if (state.inboxRequest !== key) {
+        state.inboxRequest = key;
+        state.inboxReady = api('/inbox-index?' + request).then(response => {
+          if (state.inboxRequest !== key) return;
+          if (!response.ok) { state.inboxRequest = null; toast(response.error, true); return; }
+          state.inboxResult = response.data;
+          if (!keyword && !state.mailStatus && state.mailScope === 'all' && !state.mailDateFrom && !state.mailDateTo) state.inboxTotal = response.data.total;
+          state.historyPage = response.data.current;
+          const focus = document.activeElement;
+          const editing = focus?.matches('[data-live-mail-keyword]');
+          const caret = focus?.selectionStart;
+          renderInbox();
+          if (editing) {
+            const input = $('[data-live-mail-keyword]', page);
+            input.focus({ preventScroll: true });
+            input.setSelectionRange(caret, caret);
+          }
+        });
+      }
+      const { rows, total, current } = state.inboxResult || { rows: [], total: 0, current: 0 };
+      const count = Math.max(1, Math.ceil(total / 50));
       allPanel.innerHTML = `
         <div class="filter-card"><div class="filter-row">
-          <div class="search-wrap">${icon('mail', 13)}<input class="control search-control" data-live-mail-keyword value="${esc(state.mailKeyword)}" placeholder="主题 / 发件人 / 正文"></div>
+          <div class="search-wrap">${icon('mail', 13)}<input class="control search-control" data-live-mail-keyword value="${esc(state.mailKeyword)}" placeholder="主题 / 发件人 / 公司 / 岗位"></div>
           <select class="control" data-live-mail-scope>
             <option value="all"${state.mailScope === 'all' ? ' selected' : ''}>全部邮件</option>
             <option value="relevant"${state.mailScope === 'relevant' ? ' selected' : ''}>仅招聘相关</option>
@@ -1525,7 +1763,7 @@
           ${btn(dateLabel(state.mailDateFrom, state.mailDateTo), 'small ghost', 'data-live-mail-date')}
           <span class="spacer"></span>${btn('清空筛选', 'small ghost', 'data-live-mail-clear="all"')}
         </div></div>
-        <div class="section-title"><p>共 ${rows.length} 封${state.mailScope === 'relevant' ? ' · 只显示招聘相关' : state.mailScope === 'noise' ? ' · 只显示被过滤的邮件' : ''} · 按接收时间倒序</p></div>
+        <div class="section-title"><p>共 ${total} 封${state.mailScope === 'relevant' ? ' · 只显示招聘相关' : state.mailScope === 'noise' ? ' · 只显示被过滤的邮件' : ''} · 按接收时间倒序</p>${count > 1 ? `<div class="app-actions"><button class="btn small" data-history-step="-1" ${current ? "" : "disabled"}>上一页</button>${current + 1} / ${count}<button class="btn small" data-history-step="1" ${current + 1 < count ? "" : "disabled"}>下一页</button></div>` : ""}</div>
         <div class="list-card live-scroll">${rows.length ? rows.map(messageRow).join('') : emptyState(messages.length ? '这个条件下没有邮件' : '本地邮件库是空的')}</div>`;
     }
 
@@ -1592,8 +1830,8 @@
       [...rhythm.children].filter((node) => !node.classList.contains('card-head')).forEach((node) => node.remove());
       if (mailOn) rhythm.insertAdjacentHTML('beforeend', today.length
         ? today.map(agendaItem).join('')
-        : `<div class="state-demo" style="border:0"><div><p>今天没有安排</p><p style="font-size:10px;color:var(--muted);margin-top:4px">${esc(nearestLine)}</p>`
-          + `<p style="font-size:10px;color:var(--muted);margin-top:2px">另有 ${state.events.filter((event) => !parse(event.start_time)).length} 项时间待定</p>`
+        : `<div class="state-demo" style="border:0"><div><p>今天还有空白，留着也很好。</p><p style="font-size:10px;color:var(--muted);margin-top:4px">${esc(nearestLine)}</p>`
+          + `<p style="font-size:10px;color:var(--muted);margin-top:2px">另有 ${state.events.filter((event) => !parse(event.start_time) && !event.time_verified).length} 项时间待定</p>`
           + `${btn('查看全部安排', 'small ghost', 'data-goto="timeline"')}</div></div>`);
     }
     // 左列第二张卡「接下来推进」原本是原型写死的示例（整理项目表达 / 准备星河科技二面），
@@ -1621,7 +1859,7 @@
           + `${btn('查看', 'small ghost', 'data-goto="todos"')}</div>`;
       }).join('');
       const head = $('.card-head', nextUp);
-      const body = rows || emptyState('还没有进行中的 Top Todo');
+      const body = rows || $('#today-todo-empty').innerHTML;
       if (head) head.insertAdjacentHTML('afterend', body);
       else nextUp.insertAdjacentHTML('beforeend', body);
     }
@@ -1652,7 +1890,7 @@
 
   function renderTimeline() {
     const page = $('#page-timeline');
-    if (!page || !state.events.length) return;
+    if (!page) return;
     const now = new Date();
     // 筛选控件按真实数据重写：类型与状态都带条数
     const typeCounts = new Map();
@@ -1668,7 +1906,7 @@
     const visible = state.events.filter(matchesEvent);
     // 日期区间、类型、状态只筛有时间的安排；「时间待定」是独立页签，不继承另一页签的条件
     const dated = visible.filter((event) => parse(event.start_time) && inRange(event.start_time, state.eventDateFrom, state.eventDateTo));
-    const undated = state.events.filter((event) => !parse(event.start_time));
+    const undated = state.events.filter((event) => !parse(event.start_time) && !event.time_verified);
     const upcoming = dated.filter((event) => parse(event.start_time) >= now).sort((a, b) => parse(a.start_time) - parse(b.start_time));
     const past = dated.filter((event) => parse(event.start_time) < now).sort((a, b) => parse(b.start_time) - parse(a.start_time));
     const filtered = visible.length !== state.events.length || !!(state.eventDateFrom || state.eventDateTo);
@@ -1705,12 +1943,16 @@
       panel.insertAdjacentHTML('beforeend', `<div class="live-scroll" data-live-scroll="timeline">${html}</div>`);
     }
 
+    const checked = state.events.filter(event => !parse(event.start_time) && event.time_verified);
     const undatedPanel = $('[data-view-panel="undated"]', page);
     if (undatedPanel) {
+      const notice = $('.dialog-notice', undatedPanel);
+      if (notice) notice.textContent = '这里仅显示没有开始时间的安排。填好时间后，请到时间线或月历查看。选择「暂不安排时间」后可在下方找回。';
       const card = $('.list-card', undatedPanel);
       if (card) {
         card.classList.add('live-scroll');
-        card.innerHTML = undated.length ? undated.map(undatedRow).join('') : emptyState('没有时间待定的安排');
+        card.innerHTML = (undated.length ? undated.map(undatedRow).join('') : emptyState('没有需要填写时间的安排'))
+          + (checked.length ? `<details class="checked-events"><summary>暂未定时（${checked.length}）</summary>${checked.map(undatedRow).join('')}</details>` : '');
       }
     }
     const undatedTab = $('[data-view-group="schedule"][data-view="undated"] span', page);
@@ -1761,7 +2003,7 @@
         }).join('');
         const more = list.length - shown.length;
         const cls = ['cal-cell', cell.key === today ? 'today' : '', cell.key === state.calSelected ? 'selected' : ''].filter(Boolean).join(' ');
-        return `<div class="${cls} day-cell" data-cal-day="${cell.key}"><span class="cal-num">${cell.num}</span><div class="cal-chips">${chips}${more > 0 ? `<span class="cal-more">+${more} 更多</span>` : ''}</div></div>`;
+        return `<div class="${cls} day-cell" data-cal-day="${cell.key}"><span class="cal-num">${cell.num}</span>${list.length ? `<small class="day-total">${list.length} 项</small>` : ''}<div class="cal-chips">${chips}${more > 0 ? `<span class="cal-more">+${more} 更多</span>` : ''}</div></div>`;
       }).join('');
     }
 
@@ -1774,7 +2016,7 @@
     const foot = $('[data-cal-foot]', page);
     if (foot) foot.textContent = `今天 ${todayCount} 项 · 本月 ${monthCount} 项`;
 
-    const undated = state.events.filter((event) => !parse(event.start_time)).length;
+    const undated = state.events.filter((event) => !parse(event.start_time) && !event.time_verified).length;
     const undatedTab = $('[data-schedule-undated] span', page);
     if (undatedTab) undatedTab.textContent = String(undated);
   }
@@ -1815,7 +2057,17 @@
       headActions.dataset.liveCompanyActions = '1';
       headActions.innerHTML = `${btn(icon('merge', 13) + '<span>融合重复公司</span>', 'small ghost', 'data-live-company-merge-pick')}${btn(icon('plus', 13) + '<span>添加公司</span>', 'small primary', 'data-live-company-add')}`;
     }
-    if (!state.companies.length) return;
+    const counterBar = $('.tabs', page);
+    let archiveButton = $('[data-archive-tab]', page);
+    if (counterBar && !archiveButton) {
+      archiveButton = document.createElement('button');
+      archiveButton.className = 'btn small ghost';
+      archiveButton.dataset.archiveTab = '1';
+      archiveButton.onclick = () => { state.archivedOnly = !state.archivedOnly; state.companyPage = 0; renderCompanies(); };
+      counterBar.append(archiveButton);
+    }
+    if (archiveButton) archiveButton.textContent = state.archivedOnly ? '返回跟进中' : '已归档 ' + state.companies.filter(c => c.archived).length;
+    const companies = state.companies.filter(c => !!c.archived === !!state.archivedOnly);
     const byCompany = new Map();
     for (const event of state.events) {
       if (!event.company_id) continue;
@@ -1825,9 +2077,9 @@
     const stageLabel = STAGES;
     // 列表与卡片各自记关键字：左边搜什么不影响卡片视图，反之亦然
     const listKeyword = state.companyKeyword.trim().toLowerCase();
-    const visible = listKeyword ? state.companies.filter((company) => (company.name || '').toLowerCase().includes(listKeyword)) : state.companies;
+    const visible = listKeyword ? companies.filter((company) => (company.name || '').toLowerCase().includes(listKeyword)) : companies;
     const cardKeyword = state.companyCardKeyword.trim().toLowerCase();
-    const cardVisible = cardKeyword ? state.companies.filter((company) => (company.name || '').toLowerCase().includes(cardKeyword)) : state.companies;
+    const cardVisible = cardKeyword ? companies.filter((company) => (company.name || '').toLowerCase().includes(cardKeyword)) : companies;
 
     const list = $('.company-list', page);
     if (list) {
@@ -1878,14 +2130,44 @@
     if (counter) counter.textContent = `${state.companies.length} 家公司 · ${state.events.length} 条日程`;
     const first = visible.find((company) => (byCompany.get(company.id) || []).length) || visible[0];
     if (first) renderCompanyDetail(first.id);
+    else {
+      const detail = $('.company-layout > section.card', page);
+      if (detail) detail.innerHTML = emptyState('当前没有公司');
+    }
+  }
+
+  function companyRoles(company) {
+    const groups = new Map();
+    function group(position, batch) {
+      const role = String(position || '').trim();
+      const period = String(batch || '').trim();
+      const key = JSON.stringify([role, period]);
+      if (!groups.has(key)) groups.set(key, { role, period, marks: [], mail: false });
+      return groups.get(key);
+    }
+    for (const mark of company.marks || []) group(mark.role, mark.batch).marks.push(mark);
+    for (const item of company.positions || []) group(item.position, item.batch).mail = true;
+    return [...groups.values()];
+  }
+
+  function roleSources(role) {
+    const rows = role.marks.map(mark => {
+      const source = mark.source === 'sma' ? '校招库' : mark.source === 'wechat:legacy' ? 'WorkBuddy'
+        : state.recruit.sources.find(s => s.id === mark.source)?.name || '微信群';
+      return `<div><span>本人投递 · ${esc(mark.marked_at.slice(0,10))} · ${esc(source)} · ${esc(mark.title)}</span>
+        <button class="link-button" data-company-unlink="${mark.id}" data-owner="${mark.company_id}">解除关联</button></div>`;
+    });
+    if (role.mail) rows.push('<div>来源 · 收件箱邮件</div>');
+    return rows.join('');
   }
 
   async function renderCompanyDetail(companyId) {
     const page = $('#page-companies');
     const detail = page && $('.company-layout > section.card', page);
     if (!detail) return;
+    const token = state.companyDetailToken = (state.companyDetailToken || 0) + 1;
     const result = await api(`/companies/${encodeURIComponent(companyId)}`);
-    if (!result.ok) return;
+    if (!result.ok || token !== state.companyDetailToken) return;
     const company = result.data;
     const events = (company.events || []).slice().sort((a, b) => (parse(b.start_time) || 0) - (parse(a.start_time) || 0));
     const stageLabel = STAGES;
@@ -1900,12 +2182,34 @@
       ? aliases.map((alias) => `<span class="company-alias">${esc(alias)}${keyOf(alias) === keyOf(company.name) ? '' : `<button type="button" class="link-button" title="删除别名" data-live-company-alias-chip-del="${esc(alias)}" data-live-company-alias-of="${esc(company.id)}">×</button>`}</span>`).join('')
       : '还没有别名，邮件里出现的其它写法会自动登记到这里';
     // 事件区吃满详情卡剩下的高度，和左栏公司列表等高；原文再长也不横着撑破
+    const roles = companyRoles(company);
+    const labels = roles.map(({ role, period, marks, mail }, index) => {
+      const source = marks.length ? (mail ? '投递及邮件' : '本人投递') : '邮件';
+      return `<button type="button" class="company-role" data-role-index="${index}" aria-pressed="false">
+        ${esc(role || '岗位待补')}${period ? ' · ' + esc(period) : ''}<small>${source}</small></button>`;
+    }).join('');
     detail.dataset.liveCompanyDrop = String(company.id);
     detail.innerHTML = `
-      <header class="company-detail-head"><div><h2>${esc(company.name)}</h2><p>${events.length} 条日程 · 最近阶段 ${esc(stage)}${materialCount ? ` · 面经 ${materialCount} 篇` : ''}</p></div><div class="app-actions">${materialCount ? btn(`查看面经 ${materialCount}`, 'small ghost', `data-live-company-materials="${esc(company.id)}"`) : ''}${btn(icon('merge', 13) + '<span>融合</span>', 'small ghost', `data-live-company-merge="${esc(company.id)}" title="把名称重复的公司融合进这家"`)}${tag(stage, 'blue')}</div></header>
+      <header class="company-detail-head"><div class="company-identity"><div class="company-name-row"><h2>${esc(company.name)}</h2></div><p>${events.length} 条日程 · 最近阶段 ${esc(stage)}${materialCount ? ` · 资料 ${materialCount} 篇` : ''}</p></div><div class="app-actions">${materialCount ? btn(`相关资料 ${materialCount}`, 'small ghost', `data-live-company-materials="${esc(company.id)}"`) : ''}${btn(icon('merge', 13) + '<span>融合</span>', 'small ghost', `data-live-company-merge="${esc(company.id)}" title="把名称重复的公司融合进这家"`)}${tag(stage, 'blue')}</div></header>
+      <div class="company-role-bar">
+        <div class="company-roles" role="group" aria-label="选择岗位查看来源">${labels}</div>
+        ${btn(state.archivedOnly ? '恢复跟进' : '归档公司', 'small ghost', `data-company-archive="${company.id}"`)}
+      </div>
+      <div class="company-role-sources" hidden></div>
       <div class="company-note"><b>备注</b><span class="company-note-text${company.notes ? '' : ' empty'}">${esc(company.notes || '还没有备注，点右侧「编辑」补一条')}</span><button class="link-button" data-live-company-note-edit="${esc(company.id)}">编辑</button></div>
       <div class="company-note"><b>别名</b><span class="company-note-text${aliases.length ? '' : ' empty'}">${aliasText}</span><button class="link-button" data-live-company-alias-chip-add="${esc(company.id)}">添加</button></div>
       <div class="company-events live-scroll">${events.length ? events.map(companyEvent).join('') : emptyState('这家公司还没有日程')}</div>`;
+    const strip = $('.company-roles', detail);
+    const sources = $('.company-role-sources', detail);
+    strip.addEventListener('click', event => {
+      const button = event.target.closest('[data-role-index]');
+      if (!button) return;
+      const select = button.getAttribute('aria-pressed') !== 'true';
+      strip.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-pressed', String(select));
+      sources.hidden = !select;
+      sources.innerHTML = select ? roleSources(roles[button.dataset.roleIndex]) : '';
+    });
   }
 
   /** 公司档案里加别名：写的是宿主别名表，邮件抽取和学习资料同时生效。 */
@@ -2252,7 +2556,7 @@
     dialog.addEventListener('close', cleanup, { once: true });
   }
 
-  /** 疑似重复：读取层按归一化名称自动分组，这里只负责展示；点「核对融合」进确认弹窗。 */
+  /** 疑似重复：读取层按归一化名称自动分组，这里只负责展示；点「预览合并」进确认弹窗。 */
   async function openCompanyMergeSuggestions() {
     const result = await api('/companies-merge/duplicates');
     if (!result.ok) { toast(result.error || '读取公司档案失败', true); return; }
@@ -2260,170 +2564,335 @@
     openDialog({
       title: '疑似重复的公司',
       desc: groups.length
-        ? '按本地库里公司名称归一化后的包含关系自动分组，每次打开都重新算，没有写死的名单；默认以日程最多的那家作为保留方，点「核对融合」再确认。'
+        ? '按本地库里公司名称归一化后的包含关系自动分组，每次打开都重新算，没有写死的名单；默认以日程最多的那家作为保留方，点「预览合并」再确认。'
         : '没有发现名称互相包含的公司。也可以直接拖卡片，或用详情页的「融合」按钮手动选。',
       hideFooter: true,
-      body: groups.length ? `<div class="merge-groups">${groups.slice(0, 8).map((group) => `<div class="merge-group"><div class="merge-group-head"><span class="merge-role">保留</span><strong>${esc(group.keep.name)}</strong><span class="filter-count">${group.keep.events} 条日程 · 另 ${group.others.length} 家</span>${btn('核对融合', 'small', `data-live-merge-group="${esc(group.keep.id)}"`)}</div><p class="merge-group-rest">${group.others.map((company) => esc(company.name)).join(' · ')}</p></div>`).join('')}</div>${groups.length > 8 ? '<p class="filter-count" style="margin-top:8px">只列出日程最多的 8 组，其余可以直接拖拽融合。</p>' : ''}` : ''
+      body: groups.length ? `<div class="merge-groups">${groups.slice(0, 8).map((group) => `<div class="merge-group"><div class="merge-group-head"><span class="merge-role">保留</span><strong>${esc(group.keep.name)}</strong><span class="filter-count">${group.keep.events} 条日程 · 另 ${group.others.length} 家</span>${btn('预览合并', 'small', `data-live-merge-group="${esc(group.keep.id)}"`)}</div><p class="merge-group-rest">${group.others.map((company) => esc(company.name)).join(' · ')}</p></div>`).join('')}</div>${groups.length > 8 ? '<p class="filter-count" style="margin-top:8px">只列出日程最多的 8 组，其余可以直接拖拽融合。</p>' : ''}` : ''
     });
   }
 
-  function renderRecruitment() {
+  function sourceSummaryText(source) {
+    if (!source) return '';
+    const bits = [`${Number(source.count || 0).toLocaleString('en-US')} 条`];
+    if (recruitIsGroup(source) && Number(source.message_count) > 0) bits.push(`缓存消息 ${Number(source.message_count)} 条`);
+    if (source.pending_count) bits.push(`待处理 ${source.pending_count}`);
+    if (source.schedule && recruitIsGroup(source)) bits.push(`每 ${source.schedule} 自动同步`);
+    const last = parse(source.last_sync_at);
+    if (last) bits.push(`上次同步 ${monthDay(last)} ${clock(last)}`);
+    const job = state.plugins?.recruitment?.data?.wechat?.job;
+    if (job && job.status === 'running' && job.source_id === source.id) {
+      bits.push(job.stage === 'fetching' ? `同步中 · 已拉取 ${job.pulled || 0} 条` : '同步中 · 抽取中');
+    }
+    return bits.join(' · ');
+  }
+
+  /** 页签按来源画：微信群来源在前（历史导入 → 各群），校招库固定放最后；底部操作按钮跟着当前来源类型变。 */
+  function renderRecruitTabs() {
+    const sources = state.recruit.sources
+      .filter((item) => item.enabled || item.id === state.recruit.sourceId)
+      .sort((a, b) => Number(recruitIsSma(a)) - Number(recruitIsSma(b)));
+    const tabs = sources.map((item) => `<button class="tab${item.id === state.recruit.sourceId ? ' active' : ''}" data-recruit-source="${esc(item.id)}">${esc(item.id === 'wechat:legacy' ? 'WorkBuddy · 历史导入' : item.name)} <span>${Number(item.count || 0).toLocaleString('en-US')}</span></button>`).join('');
+    const active = recruitSource();
+    const actions = [];
+    if (active?.id === 'wechat:legacy' || (recruitIsGroup(active) && sources.some(item => item.id === 'wechat:legacy'))) {
+      actions.push('<button class="btn small" data-compare-source>比对提取结果</button>');
+    }
+    if (active && ['wechat:legacy', 'sma'].includes(active.id)) {
+      actions.push(`<button class="btn small" data-import-source="${active.id}">导入 JSON</button>`);
+    }
+    if (recruitIsGroup(active)) {
+      actions.push('<button class="btn small" data-group-settings>管理群</button>');
+      actions.push(`<button class="btn small" data-live-recruit-messages="${esc(active.id)}">聊天记录</button>`);
+      actions.push(`<button class="btn small" data-live-recruit-sync="${esc(active.id)}">同步此群</button>`);
+    }
+    if (active && active.adapter === 'sma') actions.push('<button class="btn small" data-live-recruit-sma-sync>同步校招库</button>');
+    if (active && active.id !== 'sma' && Number(active.confirm_count) > 0) actions.push(`<button class="btn small" data-live-recruit-pending="${esc(active.id)}">待确认 ${Number(active.confirm_count)}</button>`);
+    actions.push('<button class="btn small ghost" data-live-recruit-add>＋ 添加微信群</button>');
+    return `<div class="recruit-sources">${tabs}</div><div class="recruit-tools"><span class="filter-count">${esc(sourceSummaryText(active))}</span><div class="app-actions">${actions.join('')}</div></div>`;
+  }
+
+  const opportunity = id => state.recruit.data?.rows?.find(item => String(item.id) === String(id));
+  function statusPicker(kind, row) {
+    const status = row.status || 'pending';
+    return `<select class="opportunity-status" data-state="${esc(status)}" aria-label="${esc(row.company)}跟进状态"
+      data-status-kind="${kind}" data-status-id="${esc(row.id)}" data-live-${kind}-status="${esc(row.id)}">
+      ${optionsOf(POSTING_STATUS_CHOICES, status, value => POSTING_STATUS[value][0])}</select>`;
+  }
+
+  function prepareTask(label, name, kind, id) {
+    return pluginEnabled('action-workbench') ? btn(label, 'small ghost', `data-origin-kind="${kind}" data-origin-id="${esc(id)}" data-prepare-task="${esc(name)}"`) : '';
+  }
+
+  function roleAction(row) {
+    if (row.status !== 'applied' || !pluginEnabled('mail-workflow')) return '';
+    return `<div class="app-actions" style="margin-bottom:12px">
+      ${tag('已投递', 'green')}<span class="spacer"></span>
+      <button class="btn small" data-fill-role>补岗位</button><button class="btn small ghost" data-undo-apply>撤销上次投递操作</button>
+    </div>`;
+  }
+
+  function bindRoleAction(kind, row) {
+    const button = $('#dialog-body [data-fill-role]');
+    if (button) button.onclick = () => openFeedback(kind, row);
+    const undo = $('#dialog-body [data-undo-apply]');
+    if (undo) undo.onclick = async () => {
+      if (!confirm('撤销这次状态和档案变更？本次新建且未被使用的公司会一并移除。')) return;
+      undo.disabled = true;
+      const result = await bridge.write('application.undo', { kind, id: row.id });
+      if (!result.ok) { undo.disabled = false; toast(result.error, true); return; }
+      closeDialog();
+      await reloadRecruitment();
+      await refreshCompanyList();
+      renderCompanies();
+      toast('已撤销上次投递操作');
+    };
+  }
+
+  let pendingReturn = null;
+  function showReturn() {
+    const pending = pendingReturn;
+    if (!pending || !document.hasFocus() || document.querySelector('dialog[open]')) return;
+    pendingReturn = null;
+    openFeedback(pending.kind, pending.row);
+  }
+  window.addEventListener('focus', () => setTimeout(showReturn, 150));
+  document.addEventListener('close', () => setTimeout(showReturn, 150), true);
+
+  async function saveStatus(kind, row, status, button) {
+    button.disabled = true;
+    try {
+      const result = await bridge.write(kind === 'sma' ? 'smaPosting.status' : 'posting.status', { id: row.id, status });
+      if (!result.ok) throw new Error(result.error || '状态保存失败');
+      await reloadRecruitment();
+      toast('已标记为「' + POSTING_STATUS[status][0] + '」');
+      return true;
+    } catch (error) {
+      toast(error.message, true);
+      return false;
+    } finally { button.disabled = false; }
+  }
+
+  function openFeedback(kind, row) {
+    const enabled = pluginEnabled('mail-workflow');
+    const roles = String(row.positions || row.position || '').split(/[,，、；;]/).map(v => v.trim()).filter(Boolean);
+    openDialog({
+      title: row.status === 'applied' ? '补充投递信息' : '这次投递了吗？',
+      desc: [row.company, row.batch, row.location].filter(Boolean).join('  ·  '),
+      hideFooter: true,
+      body: `<div class="application-feedback">
+        ${enabled ? `<label class="form-field"><span>公司名称</span><input data-apply-company maxlength="60" value="${esc(row.company || '')}"></label>
+          <label class="form-field"><span>实际投递岗位（选填）</span><input data-apply-role maxlength="120" list="role-options" placeholder="可直接输入多个岗位，用顿号分隔"></label>
+          <datalist id="role-options">${roles.map(value => `<option value="${esc(value)}"></option>`).join('')}</datalist>
+          <label><input type="checkbox" data-apply-file checked> 同时建档或使用同名档案，填写的岗位追加到备注</label>` : '公司档案已停用，仅更新机会状态。'}
+        <div role="alert"></div>
+        <div class="app-actions"><button class="btn ghost" data-close>暂不修改</button><button class="btn primary" data-save-apply>${row.status === 'applied' ? '保存' : '确认已投递'}</button></div>
+      </div>`
+    });
+    const box = $('.application-feedback');
+    const file = $('[data-apply-file]', box);
+    if (file) file.onchange = () => {
+      for (const input of $$('input:not([type=checkbox])', box)) input.disabled = !file.checked;
+    };
+    const save = $('[data-save-apply]', box);
+    save.onclick = async () => {
+      const name = $('[data-apply-company]', box)?.value.trim();
+      const role = $('[data-apply-role]', box)?.value.trim();
+      const archive = file?.checked;
+      const report = $('[role=alert]', box);
+      save.disabled = true;
+      try {
+        let existing;
+        if (archive) {
+          if (!name) throw new Error('请填公司名称，或取消同时建档');
+          const check = await api('/companies-merge/name-check?name=' + encodeURIComponent(name));
+          if (!check.ok) throw new Error(check.error);
+          const { exact, sameKey, alias } = check.data;
+          existing = exact || sameKey;
+          if (alias && alias.company_id !== existing?.id) throw new Error('这是「' + alias.name + '」的别名，请核对并填写档案全称');
+        }
+        const status = await bridge.write('application.save', { kind, id: row.id, archive, companyId: existing?.id, name, role });
+        if (!status.ok) throw new Error(status.error);
+        await reloadRecruitment();
+        if (archive) { await refreshCompanyList(); renderCompanies(); }
+        if (box.isConnected) closeDialog();
+        toast(archive ? '已投递 · 已记入' + name : '已标记为已投递');
+      } catch (error) {
+        report.textContent = error.message;
+        if (!box.isConnected) toast(error.message, true);
+      } finally { save.disabled = false; }
+    };
+  }
+
+  function compareSources() {
+    const groups = state.recruit.sources.filter(recruitIsGroup);
+    openDialog({ title: '比对提取结果', desc: 'WorkBuddy 历史导入与客户端群提取 · 只读核对',
+      body: groups.length ? `<select aria-label="选择对照群" data-compare-group>${groups.map(group =>
+        `<option value="${esc(group.id)}" ${group.id === state.recruit.sourceId ? 'selected' : ''}>${esc(group.name)}</option>`).join('')}</select>
+        <div data-comparison></div>` : '接入对应微信群并同步后，可在这里核对两份结果。历史导入会继续保留。' });
+    const select = $('[data-compare-group]');
+    if (!select) return;
+    const output = $('[data-comparison]');
+    let seq = 0;
+    async function show(page) {
+      const token = ++seq;
+      const result = await api('/recruitment/comparison?source=' + encodeURIComponent(select.value) + '&page=' + page);
+      if (token !== seq) return;
+      if (!result.ok) { output.textContent = result.error; return; }
+      const { total, paired, changed, rows } = result.data;
+      const labels = { company: '公司', position: '岗位', location: '地点', apply_url: '网申' };
+      output.innerHTML = `<p>一致 ${paired - changed}　字段差异 ${changed}　未配对 ${total - paired}</p>
+        <p>按唯一消息编号或相同原文摘要配对。请人工核对，两侧一致也可能有误。</p>
+        <div class="compare-line"><b>WorkBuddy</b><b>客户端</b></div>
+        ${rows.map(({ a, b, diff }) => `<div class="compare-line">${[a, b].map(item => item ?
+          `<div>${Object.entries(labels).map(([key, label]) => `<div class="${diff.includes(key) ? 'changed' : ''}">${label}　${esc(item[key] || '—')}</div>`).join('')}</div>`
+          : '<span>未找到配对记录</span>').join('')}</div>`).join('')}
+        <div class="app-actions"><button class="btn" data-prev ${page <= 1 ? 'disabled' : ''}>上一页</button>${page} / ${Math.max(1, Math.ceil(total / 20))}<button class="btn" data-next ${page * 20 >= total ? 'disabled' : ''}>下一页</button></div>`;
+      $('[data-prev]', output).onclick = () => show(page - 1);
+      $('[data-next]', output).onclick = () => show(page + 1);
+    }
+    select.onchange = () => show(1);
+    void show(1);
+  }
+
+  function renderRecruitPostingRow(posting) {
+    const published = parse(posting.msg_time) || parse(posting.created_at);
+    const wasFiltered = posting.filter_status && posting.filter_status !== 'kept';
+    const confidence = Number(posting.confidence);
+    const dot = Number.isFinite(confidence)
+      ? `<span class="confidence-dot is-${confidence >= 0.85 ? 'green' : confidence >= 0.7 ? 'yellow' : 'red'}" title="抽取置信度 ${Math.round(confidence * 100)}%"></span>` : '';
+    const session = parse(posting.info_session_time);
+    return `<div class="list-row" data-live-posting-row="${esc(posting.id)}"><div class="type-square">${icon('building', 14)}</div><div class="row-main"><div class="row-title">${dot}<span>${esc(posting.company || '（无公司）')}</span><span style="font-weight:400;color:var(--muted)">${esc(posting.position || '岗位未提取')}</span>${wasFiltered ? tag(filterStatusLabel(posting.filter_status), '') : ''}</div><div class="row-meta"><span>${esc(posting.location || '地区未标注')}</span><span>${esc(DEGREE[posting.degree_min] || posting.degree_min || '学历未标注')}</span><span>${esc(posting.sender || '')}</span>${session ? `<span>宣讲 ${monthDay(session)} ${clock(session)}</span>` : ''}</div><div class="row-excerpt">${esc(snippetOf(posting))}</div></div><span class="date-cell">${published ? monthDay(published) : ''}</span><div class="row-actions">${statusPicker('posting', posting)}${posting.apply_url ? btn('网申', 'small primary', `data-live-open-url="${esc(posting.apply_url)}" data-apply-kind="posting" data-apply-id="${esc(posting.id)}"`) : ''}${btn('详情', 'small ghost', `data-live-posting="${esc(posting.id)}"`)}</div></div>`;
+  }
+
+  function renderRecruitSmaRow(row) {
+    const published = parse(`${row.full_date || ''}T00:00:00`);
+    const titles = String(row.positions || '').split(/[,，、]/).map((item) => item.trim()).filter(Boolean);
+    const positionText = titles.slice(0, 2).join(' / ') + (titles.length > 2 ? ` 等 ${titles.length} 个岗位` : '');
+    return `<div class="list-row"><div class="type-square">${icon('building', 14)}</div><div class="row-main"><div class="row-title"><span>${esc(row.company || '（无公司）')}</span><span style="font-weight:400;color:var(--muted)">${esc(positionText || '岗位未标注')}</span>${row.batch ? tag(row.batch, '') : ''}</div><div class="row-meta"><span>${esc(row.location || '城市未标注')}</span><span>${esc(row.industry || '行业未标注')}</span><span>${esc(row.nature || '')}</span></div><div class="row-excerpt">${esc(String(row.evaluation || '').slice(0, 120))}</div></div><span class="date-cell">${published ? monthDay(published) : ''}</span><div class="row-actions">${statusPicker('sma', row)}${row.app_link ? btn('网申', 'small primary', `data-live-open-url="${esc(row.app_link)}" data-apply-kind="sma" data-apply-id="${esc(row.id)}"`) : ''}${btn('详情', 'small ghost', `data-live-sma="${esc(row.id)}"`)}</div></div>`;
+  }
+
+  /** 招聘页：来源页签来自 /recruitment/sources；当前来源的筛选、排序、分页一次请求拿回（SQL 里做）。 */
+  async function renderRecruitment() {
     const page = $('#page-recruitment');
     if (!page) return;
-    // 两个页签都是真的：左边是群里/邮件里抓到的机会（job_postings），
-    // 右边是同步下来的整份校招库（sma_postings）。早先只留一个页签，是因为库里当时只有一张表。
-    const tabButtons = $$('.tabs .tab', page);
-    if (tabButtons[0]) {
-      const count = $('span', tabButtons[0]);
-      if (count) count.textContent = String(state.postings.length);
-      tabButtons[0].classList.toggle('active', state.recruitSource === 'postings');
+    $('.app-page-head .app-actions button', page)?.remove();
+    const retry = btn('重新读取', 'small', 'data-live-refresh="recruitment"');
+    const tabsBar = $('.tabs', page);
+    const card = $('.app-content > .list-card', page);
+    if (!state.recruit.sources.length) {
+      if (tabsBar) tabsBar.innerHTML = '<span class="filter-count">还没有招聘来源</span>';
+      if (card) card.innerHTML = emptyState('招聘来源还没准备好') + retry;
+      ensurePagerHost(page, 'recruitment').innerHTML = '';
+      return;
     }
-    if (tabButtons[1]) {
-      const count = $('span', tabButtons[1]);
-      if (count) count.textContent = state.smaTotal ? state.smaTotal.toLocaleString('en-US') : '0';
-      tabButtons[1].classList.toggle('active', state.recruitSource === 'sma');
+    const sourceId = state.recruit.sourceId;
+    const source = recruitSource();
+    const view = recruitView(sourceId);
+    if (tabsBar) {
+      tabsBar.classList.add('recruit-nav');
+      tabsBar.innerHTML = renderRecruitTabs();
+      $('.recruit-sources .active', tabsBar)?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
     }
-    const headButton = $('.app-page-head .app-actions button', page);
-    if (headButton) {
-      headButton.removeAttribute('data-toast');
-      headButton.dataset.liveRefresh = 'recruitment';
-      const label = $('span', headButton);
-      if (label) label.textContent = '刷新本地库';
+    // 切换来源或连续筛选后，较早发出、较晚返回的请求结果直接丢弃
+    const token = ++state.recruit.token;
+    const result = await api(`/recruitment/postings?${recruitQuery(sourceId, view).toString()}`);
+    if (token !== state.recruit.token || state.recruit.sourceId !== sourceId) return;
+    if (!result.ok) {
+      state.recruit.data = null;
+      if (card) card.innerHTML = emptyState(`招聘列表读取失败：${result.error || '未知错误'}`) + retry;
+      return;
     }
-    if (state.recruitSource === 'sma') { void renderSma(); return; }
-    if (!state.postings.length) return;
-    const total = state.postings.length;
-    const sorted = state.postings.slice().sort((a, b) => (parse(b.msg_time) || 0) - (parse(a.msg_time) || 0));
-    // 不含状态的筛选结果：chips 的计数以它为基数，切换状态时其他 chip 的数字不会跟着跳
-    const scoped = sorted.filter((posting) => matchesPosting(posting, { ignoreStatus: true }));
-    const counts = { pending: 0, interested: 0, applied: 0, ignored: 0 };
-    for (const posting of scoped) counts[posting.status] = (counts[posting.status] || 0) + 1;
-    const filtered = scoped.filter((posting) => matchesPosting(posting));
-    const info = paginate(filtered, state.postingPage, POSTING_PAGE_SIZE);
-    state.postingPage = info.page;
-    const rows = info.rows;
-
-    // 批次 / 行业 / 地区在本地库里没有对应字段：前两个换成真实维度（过滤结果、学历要求），
-    // 第三个原本是地区（230 条里缺 156 条，噪声太大），换成有没有网申链接。
-    const filterCounts = new Map();
-    const degreeCounts = new Map();
-    for (const posting of state.postings) {
-      filterCounts.set(posting.filter_status || '', (filterCounts.get(posting.filter_status || '') || 0) + 1);
-      degreeCounts.set(posting.degree_min || '', (degreeCounts.get(posting.degree_min || '') || 0) + 1);
-    }
+    const data = result.data;
+    state.recruit.data = data;
+    state.recruit.page = data.page;
+    state.postings = data.rows; // 只保留当前页，供详情弹窗/搜索定位使用
+    const sma = recruitIsSma(source);
+    const facets = data.facets || {};
+    const total = Number(data.total || 0);
+    const libraryTotal = Number(source?.count || 0);
     const selects = $$('.filter-card select', page);
-    fillSelect(selects[0], [['all', `全部过滤结果 ${total}`], ...[...filterCounts.entries()].sort((a, b) => b[1] - a[1]).map(([value, count]) => [value, `${filterStatusLabel(value)} ${count}`])], state.postingFilterStatus || 'all');
-    fillSelect(selects[1], [['all', `全部学历 ${total}`], ...[...degreeCounts.entries()].sort((a, b) => b[1] - a[1]).map(([value, count]) => [value, `${DEGREE[value] || value || '未标注'} ${count}`])], state.postingDegree || 'all');
-    if (selects[2]) {
-      const withLink = state.postings.filter((posting) => posting.apply_url).length;
-      selects[2].hidden = false;
-      fillSelect(selects[2], [['all', `全部链接 ${total}`], ['yes', `有网申链接 ${withLink}`], ['no', `只有来源 ${total - withLink}`]], state.postingHasLink || 'all');
+    if (sma) {
+      const facetList = (list, allLabel) => [['all', allLabel], ...(list || []).map((row) => [row.v, `${row.v} ${row.n}`])];
+      const batchOptions = facetList(facets.batch, `全部批次 ${libraryTotal}`);
+      fillSelect(selects[0], batchOptions, batchOptions.some(([value]) => value === view.batch) ? view.batch : 'all');
+      const industryOptions = facetList(facets.industry, `全部行业 ${libraryTotal}`);
+      fillSelect(selects[1], industryOptions, industryOptions.some(([value]) => value === view.industry) ? view.industry : 'all');
+      if (selects[2]) {
+        selects[2].hidden = false;
+        const locationOptions = facetList(facets.location, '全部城市');
+        fillSelect(selects[2], locationOptions, locationOptions.some(([value]) => value === view.location) ? view.location : 'all');
+      }
+    } else {
+      const sortEntries = (map) => Object.entries(map || {}).sort((a, b) => b[1] - a[1]);
+      const filterOptions = [['', `全部过滤结果 ${libraryTotal}`], ...sortEntries(facets.filter).map(([value, count]) => [value, `${filterStatusLabel(value)} ${count}`])];
+      fillSelect(selects[0], filterOptions, filterOptions.some(([value]) => value === view.filter) ? view.filter : '');
+      const degreeOptions = [['', `全部学历 ${libraryTotal}`], ...sortEntries(facets.degree).map(([value, count]) => [value, `${DEGREE[value] || value || '未标注'} ${count}`])];
+      fillSelect(selects[1], degreeOptions, degreeOptions.some(([value]) => value === view.degree) ? view.degree : '');
+      if (selects[2]) {
+        selects[2].hidden = false;
+        const link = facets.link || { yes: 0, no: 0 };
+        const linkOptions = [['', `全部链接 ${libraryTotal}`], ['yes', `有网申链接 ${link.yes || 0}`], ['no', `只有来源 ${link.no || 0}`]];
+        fillSelect(selects[2], linkOptions, linkOptions.some(([value]) => value === view.link) ? view.link : '');
+      }
     }
     // 「更多 / 规则」「展示设置」在原型里是示例弹窗（批次、行业、来源渠道本地库都没有），移除
     $$('[data-dialog="moreFilters"], [data-dialog="display"]', page).forEach((node) => node.remove());
-    const latest = parse(sorted[0] && sorted[0].msg_time);
-    const sync = $('.tabs .filter-count', page);
-    if (sync) sync.textContent = `招聘机会 ${total} 条${latest ? ` · 最新 ${fullDay(latest)}` : ''} · 校招库 ${state.smaTotal} 条`;
     const dateTrigger = $('[data-date] span', page);
-    if (dateTrigger) dateTrigger.textContent = dateLabel(state.postingDateFrom, state.postingDateTo);
-    const postingSearch = $('.filter-card .search-control', page);
-    if (postingSearch) postingSearch.value = state.postingKeyword;
+    if (dateTrigger) dateTrigger.textContent = dateLabel(view.from, view.to);
+    const searchInput = $('.filter-card .search-control', page);
+    if (searchInput && searchInput.value !== view.keyword) searchInput.value = view.keyword;
 
+    const counts = facets.status || {};
+    const scopedTotal = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
     const chips = $$('[data-chips] .filter-chip', page);
-    const labels = [`全部 ${scoped.length}`, `待处理 ${counts.pending}`, `感兴趣 ${counts.interested}`, `已投递 ${counts.applied}`, `已忽略 ${counts.ignored}`];
-    const active = [null, 'pending', 'interested', 'applied', 'ignored'].indexOf(state.postingStatus);
+    const labels = [`全部 ${scopedTotal}`, `待处理 ${counts.pending || 0}`, `感兴趣 ${counts.interested || 0}`, `已投递 ${counts.applied || 0}`, `已忽略 ${counts.ignored || 0}`];
+    const activeIndex = RECRUIT_STATUS_ORDER.indexOf(view.status || null);
     chips.forEach((chip, index) => {
       if (labels[index]) chip.textContent = labels[index];
-      chip.classList.toggle('active', index === (active < 0 ? 0 : active));
+      chip.classList.toggle('active', index === (activeIndex < 0 ? 0 : activeIndex));
     });
     const summary = $('.section-title p', page);
-    const activeFilters = [state.postingStatus && '状态', state.postingFilterStatus && '过滤结果', state.postingDegree && '学历', state.postingHasLink && '网申链接', (state.postingDateFrom || state.postingDateTo) && '发布时间', state.postingKeyword.trim() && '关键词'].filter(Boolean);
-    if (summary) summary.textContent = `共 ${info.total} 条${activeFilters.length ? `（已按${activeFilters.join('、')}筛选，库内共 ${total} 条）` : ''} · 按发布时间倒序 · 每页 ${POSTING_PAGE_SIZE} 条`;
+    const activeFilters = [
+      view.status && '状态',
+      sma ? view.batch && '批次' : view.filter && '过滤结果',
+      sma ? view.industry && '行业' : view.degree && '学历',
+      sma ? view.location && '城市' : view.link && '网申链接',
+      (view.from || view.to) && (sma ? '发布日期' : '发布时间'),
+      view.keyword.trim() && '关键词'
+    ].filter(Boolean);
+    if (summary) summary.textContent = `共 ${total} 条${activeFilters.length ? `（已按${activeFilters.join('、')}筛选，库内共 ${libraryTotal} 条）` : ''} · 按${sma ? '发布日期' : '发布时间'}倒序 · 每页 ${data.size} 条`;
 
-    const card = $('.app-content > .list-card', page);
     if (!card) return;
-    // 两百多条招聘列表：卡片内部滚动 + 分页，页面保持一屏
+    // 卡片内部滚动 + 分页，页面保持一屏
     card.classList.add('live-scroll');
-    card.innerHTML = rows.length ? rows.map((posting) => {
-      const published = parse(posting.msg_time);
-      const status = POSTING_STATUS[posting.status] || [posting.status || '未标注', ''];
-      const wasFiltered = posting.filter_status && posting.filter_status !== 'kept';
-      return `<div class="list-row" data-live-posting-row="${esc(posting.id)}"><div class="type-square">${icon('building', 14)}</div><div class="row-main"><div class="row-title"><span>${esc(posting.company || '（无公司）')}</span><span style="font-weight:400;color:var(--muted)">${esc(posting.position || '岗位未提取')}</span>${tag(status[0], status[1])}${wasFiltered ? tag(filterStatusLabel(posting.filter_status), '') : ''}</div><div class="row-meta"><span>${esc(posting.location || '地区未标注')}</span><span>${esc(DEGREE[posting.degree_min] || posting.degree_min || '学历未标注')}</span><span>${esc(posting.sender || '')}</span></div><div class="row-excerpt">${esc(snippetOf(posting))}</div></div><span class="date-cell">${published ? monthDay(published) : ''}</span><div class="row-actions">${posting.apply_url ? btn('网申', 'small primary', `data-live-open-url="${esc(posting.apply_url)}"`) : ''}${btn('详情', 'small ghost', `data-live-posting="${esc(posting.id)}"`)}</div></div>`;
-    }).join('') : emptyState('这个条件下没有招聘记录');
+    card.innerHTML = data.rows.length
+      ? data.rows.map((row) => (sma ? renderRecruitSmaRow(row) : renderRecruitPostingRow(row))).join('')
+      : emptyState(sma ? '这个条件下校招库里没有记录' : '这个条件下没有招聘记录');
 
     // 底部翻页条：统一用分页组件并吸在内容区底部，列表滚动时不会被推走。
-    ensurePagerHost(page, 'recruitment').innerHTML = pagerHtml('recruitment', info, '条', true);
+    // 校招库沿用独立的 'sma' 分页 key（验收脚本与历史交互都按它定位），其余来源共用 'recruitment'。
+    ensurePagerHost(page, 'recruitment').innerHTML = pagerHtml(sma ? 'sma' : 'recruitment', {
+      total, page: data.page, pages: data.pages,
+      from: total ? (data.page - 1) * data.size + 1 : 0, to: Math.min(data.page * data.size, total),
+    }, '条', true);
   }
 
-  /* ------------------------------ 校招库 ------------------------------ */
-
-  /** 校招库按条件从库里取一页：一万四千条不能整表拉进渲染进程。 */
-  async function loadSma() {
-    const params = new URLSearchParams({ page: String(state.smaPage), size: String(POSTING_PAGE_SIZE) });
-    if (state.smaStatus) params.set('status', state.smaStatus);
-    if (state.smaBatch) params.set('batch', state.smaBatch);
-    if (state.smaIndustry) params.set('industry', state.smaIndustry);
-    if (state.smaLocation) params.set('location', state.smaLocation);
-    if (state.smaKeyword.trim()) params.set('keyword', state.smaKeyword.trim());
-    if (state.smaDateFrom) params.set('from', state.smaDateFrom);
-    if (state.smaDateTo) params.set('to', state.smaDateTo);
-    const result = await api(`/sma-postings?${params.toString()}`);
-    if (!result.ok) { state.smaData = null; toast(`校招库读取失败：${result.error}`, true); return null; }
-    state.smaData = result.data;
-    state.smaPage = result.data.page;
-    return result.data;
-  }
-
-  async function renderSma() {
-    const page = $('#page-recruitment');
-    if (!page) return;
-    const token = ++state.smaToken;
-    const data = await loadSma();
-    // 拉取期间用户可能已经切回「招聘机会」，过期结果直接丢弃
-    if (token !== state.smaToken || state.recruitSource !== 'sma' || !data) return;
-    const selects = $$('.filter-card select', page);
-    const facetList = (list, allLabel) => [['all', allLabel], ...list.map((row) => [row.v, `${row.v} ${row.n}`])];
-    fillSelect(selects[0], facetList(data.facets.batch, '全部批次'), state.smaBatch || 'all');
-    fillSelect(selects[1], facetList(data.facets.industry, '全部行业'), state.smaIndustry || 'all');
-    if (selects[2]) {
-      selects[2].hidden = false;
-      fillSelect(selects[2], facetList(data.facets.location, '全部城市'), state.smaLocation || 'all');
+  /** 重新取来源列表（新增群、同步完成后计数会变），再重绘当前来源。 */
+  async function reloadRecruitment() {
+    const result = await api('/recruitment/sources');
+    if (result.ok && Array.isArray(result.data)) {
+      state.recruit.sources = result.data;
+      if (!state.recruit.sources.some((item) => item.id === state.recruit.sourceId)) state.recruit.sourceId = pickRecruitSource(state.recruit.sources);
     }
-    const sync = $('.tabs .filter-count', page);
-    if (sync) sync.textContent = `招聘机会 ${state.postings.length} 条 · 校招库 ${Number(data.total || 0).toLocaleString('en-US')} 条`;
-    const dateTrigger = $('[data-date] span', page);
-    if (dateTrigger) dateTrigger.textContent = dateLabel(state.smaDateFrom, state.smaDateTo);
-    const smaSearch = $('.filter-card .search-control', page);
-    if (smaSearch) smaSearch.value = state.smaKeyword;
-    const counts = data.facets.status || {};
-    const chips = $$('[data-chips] .filter-chip', page);
-    const labels = [`全部 ${data.total}`, `待处理 ${counts.pending || 0}`, `感兴趣 ${counts.interested || 0}`, `已投递 ${counts.applied || 0}`, `已忽略 ${counts.ignored || 0}`];
-    const active = [null, 'pending', 'interested', 'applied', 'ignored'].indexOf(state.smaStatus);
-    chips.forEach((chip, index) => {
-      if (labels[index]) chip.textContent = labels[index];
-      chip.classList.toggle('active', index === (active < 0 ? 0 : active));
-    });
-    const summary = $('.section-title p', page);
-    const activeFilters = [state.smaStatus && '状态', state.smaBatch && '批次', state.smaIndustry && '行业', state.smaLocation && '城市', (state.smaDateFrom || state.smaDateTo) && '发布日期', state.smaKeyword.trim() && '关键词'].filter(Boolean);
-    if (summary) summary.textContent = `共 ${data.total} 条${activeFilters.length ? `（已按${activeFilters.join('、')}筛选）` : ''} · 按发布日期倒序 · 每页 ${POSTING_PAGE_SIZE} 条`;
-    const card = $('.app-content > .list-card', page);
-    if (!card) return;
-    card.classList.add('live-scroll');
-    card.innerHTML = data.rows.length ? data.rows.map((row) => {
-      const published = parse(`${row.full_date || ''}T00:00:00`);
-      const status = POSTING_STATUS[row.status] || ['待处理', 'info'];
-      const titles = String(row.positions || '').split(/[,，、]/).map((item) => item.trim()).filter(Boolean);
-      const positionText = titles.slice(0, 2).join(' / ') + (titles.length > 2 ? ` 等 ${titles.length} 个岗位` : '');
-      return `<div class="list-row"><div class="type-square">${icon('building', 14)}</div><div class="row-main"><div class="row-title"><span>${esc(row.company || '（无公司）')}</span><span style="font-weight:400;color:var(--muted)">${esc(positionText || '岗位未标注')}</span>${tag(status[0], status[1])}${row.batch ? tag(row.batch, '') : ''}</div><div class="row-meta"><span>${esc(row.location || '城市未标注')}</span><span>${esc(row.industry || '行业未标注')}</span><span>${esc(row.nature || '')}</span></div><div class="row-excerpt">${esc(String(row.evaluation || '').slice(0, 120))}</div></div><span class="date-cell">${published ? monthDay(published) : ''}</span><div class="row-actions">${row.app_link ? btn('网申', 'small primary', `data-live-open-url="${esc(row.app_link)}"`) : ''}${btn('详情', 'small ghost', `data-live-sma="${esc(row.id)}"`)}</div></div>`;
-    }).join('') : emptyState('这个条件下校招库里没有记录');
-
-    ensurePagerHost(page, 'recruitment').innerHTML = pagerHtml('sma', { total: data.total, page: data.page, pages: data.pages, from: data.total ? (data.page - 1) * data.size + 1 : 0, to: Math.min(data.page * data.size, data.total) }, '条', true);
+    await renderRecruitment();
   }
+
+  /* ------------------------------ 校招库与微信群接入 ------------------------------ */
 
   /** 校招库详情：岗位清单太长，弹窗里展开，状态可改。 */
-  function openSmaDialog(id) {
-    const data = state.smaData;
-    const row = data && data.rows.find((item) => String(item.id) === String(id));
+  function openSmaDialog(id, source) {
+    const data = state.recruit.data;
+    const row = source || data && (data.rows || []).find((item) => String(item.id) === String(id));
     if (!row) return;
     const titles = String(row.positions || '').split(/[,，、]/).map((item) => item.trim()).filter(Boolean);
     openDialog({
@@ -2431,6 +2900,7 @@
       desc: [row.batch, row.industry, row.nature].filter(Boolean).join(' · ') || '校招库同步记录',
       hideFooter: true,
       body: `
+        ${roleAction(row)}${prepareTask('准备投递', '准备投递 · ' + row.company + ' ' + (row.batch || ''), 'sma', row.id)}
         <div class="form-grid">
           ${field('发布日期', row.full_date || '未标注')}
           ${field('城市', row.location || '未标注')}
@@ -2444,17 +2914,340 @@
           <p>${esc(row.evaluation || '（无）')}</p>
         </div>
         <div class="app-actions" style="margin-top:12px">
-          <label class="form-field" style="margin:0"><span>我的状态</span>
-            <select data-live-sma-status="${esc(row.id)}">
-              ${[['pending', '待处理'], ['interested', '感兴趣'], ['applied', '已投递'], ['ignored', '已忽略']].map(([value, label]) => `<option value="${value}"${(row.status || 'pending') === value ? ' selected' : ''}>${label}</option>`).join('')}
-            </select>
-          </label>
           <span class="spacer"></span>
-          ${row.app_link ? btn('网申页面', 'small primary', `data-live-open-url="${esc(row.app_link)}"`) : ''}
+          ${row.app_link ? btn('网申页面', 'small primary', `data-live-open-url="${esc(row.app_link)}" data-apply-kind="sma" data-apply-id="${esc(row.id)}"`) : ''}
           ${row.source_link ? btn('招聘原文', 'small ghost', `data-live-open-url="${esc(row.source_link)}"`) : ''}
           ${btn('关闭', 'small ghost', 'data-live-close')}
         </div>`
     });
+    bindRoleAction('sma', row);
+  }
+
+  /**
+   * 添加微信群来源：先检测 WeChatDataAnalysis 是否连接（已连接 / 未连接+原因），
+   * 不自动拉起、不做跳转，只给开启步骤和填 Token 的地方；已连接时列出群聊，点「添加」入来源表。
+   */
+  async function openRecruitAddDialog(patch = null) {
+    if (patch) state.recruit.adding = { ...(state.recruit.adding || {}), ...patch };
+    if (!state.recruit.adding) state.recruit.adding = { status: null, sessions: null, query: '', error: '' };
+    openDialog({
+      title: '添加微信群来源',
+      desc: '优先通过本机 WeChatDataAnalysis 的 MCP 接口读取；WDA 没开时自动回退本地直连内核（只读解密本机微信数据库）。客户端不自动启动 WDA，也不上传到任何服务器。',
+      hideFooter: true,
+      body: '<div id="recruit-add-body"><p class="filter-count">正在检测 WeChatDataAnalysis…</p></div>'
+    });
+    await renderRecruitAddBody();
+  }
+
+  async function renderRecruitAddBody() {
+    const adding = state.recruit.adding;
+    if (!adding) return;
+    let body = $('#recruit-add-body');
+    if (!body) return;
+    const hadSearchFocus = document.activeElement?.matches?.('[data-recruit-session-search]');
+    if (!adding.status) {
+      const status = await run('recruitment', 'wechat.status').catch((error) => ({ connected: false, code: 'error', message: error.message || '检测失败' }));
+      adding.status = status;
+      body = $('#recruit-add-body');
+      if (!body) return;
+    }
+    const status = adding.status;
+    if (!status.connected) {
+      adding.sessions = null;
+      body.innerHTML = `
+        <div class="dialog-notice">未连接：${esc(status.message || 'WeChatDataAnalysis 没有响应')}</div>
+        <div class="reading-preview" style="padding:0;margin-top:10px">
+          <h3>需要你手动做（客户端不会自己拉起 WDA）</h3>
+          <p>1. 打开微信桌面版并登录（本地直连兜底必须保持微信运行）；<br>2. 可选增强：打开 WeChatDataAnalysis，完成解密后在设置里开启 MCP 服务（默认地址 http://127.0.0.1:10392/mcp），复制 Token 填在下面点「保存并检测」；<br>3. 没装 WDA 也能用：保持微信登录，客户端会用本地直连内核（移植 WDA 解密/读库逻辑）兜底读取，无需 Token。</p>
+        </div>
+        <div class="form-grid" style="margin-top:10px">
+          <label class="form-field full"><span>MCP 地址</span><input data-recruit-cfg="url" value="${esc(adding.url ?? status.url ?? 'http://127.0.0.1:10392/mcp')}"></label>
+          <label class="form-field full"><span>MCP Token</span><input data-recruit-cfg="token" type="password" placeholder="粘贴 WeChatDataAnalysis 设置里的 Token"></label>
+        </div>
+        <div class="app-actions" style="margin-top:10px">
+          <span class="spacer"></span>
+          ${btn('保存并检测', 'small primary', 'data-live-recruit-config')}
+          ${btn('重新检测', 'small ghost', 'data-live-recruit-recheck')}
+          ${btn('关闭', 'small ghost', 'data-live-close')}
+        </div>`;
+      return;
+    }
+    if (!adding.sessions) {
+      body.innerHTML = `<div class="dialog-notice">${esc(status.message || '已连接')}，正在读取群聊列表…</div>`;
+      try {
+        const result = await run('recruitment', 'wechat.sessions', {});
+        adding.sessions = result.sessions || [];
+        adding.error = '';
+      } catch (error) {
+        adding.sessions = [];
+        adding.error = error.message || '读取群聊列表失败';
+      }
+      body = $('#recruit-add-body');
+      if (!body || state.recruit.adding !== adding) return;
+    }
+    const query = (adding.query || '').trim().toLowerCase();
+    const sessions = (adding.sessions || []).filter((item) => !query || item.name.toLowerCase().includes(query) || item.username.toLowerCase().includes(query));
+    body.innerHTML = `
+      <div class="dialog-notice">${esc(status.message || '已连接')}${adding.error ? ` · ${esc(adding.error)}` : ''}</div>
+      <div class="app-actions" style="margin-top:10px">
+        <input class="search-input" data-recruit-session-search placeholder="搜索群名" value="${esc(adding.query || '')}">
+        <span class="spacer"></span>${btn('重新检测', 'small ghost', 'data-live-recruit-recheck')}
+      </div>
+      <div class="reading-preview" style="padding:0;margin-top:8px;max-height:260px;overflow:auto">
+        ${sessions.length ? sessions.slice(0, 60).map((item) => {
+          const added = state.recruit.sources.some((source) => source.id === `wechat:${item.username}`);
+          return `<div class="list-row" style="padding:6px 0"><div class="row-main"><div class="row-title"><span>${esc(item.name)}</span></div><div class="row-meta"><span>${esc(item.username)}</span>${item.preview ? `<span>${esc(item.preview)}</span>` : ''}</div></div>${added ? tag('已添加', 'green') : btn('添加', 'small primary', `data-live-recruit-add-room="${esc(item.username)}" data-recruit-add-name="${esc(item.name)}"`)}</div>`;
+        }).join('') : `<p class="filter-count">${(adding.sessions || []).length ? '没有匹配的群聊' : '没有读到群聊：请确认微信已登录；如使用 WDA MCP，在 WeChatDataAnalysis 里刷新索引后再点「重新检测」。'}</p>`}
+      </div>
+      <div class="app-actions" style="margin-top:8px">
+        <span class="filter-count">群聊只保存在本机，原文保留 24 小时</span>
+        <span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}
+      </div>`;
+    if (hadSearchFocus) {
+      const input = $('[data-recruit-session-search]');
+      if (input) { input.focus({ preventScroll: true }); const end = input.value.length; try { input.setSelectionRange(end, end); } catch { /* 非文本输入框 */ } }
+    }
+  }
+
+  async function saveRecruitWechatConfig() {
+    const adding = state.recruit.adding;
+    if (!adding) return;
+    const url = ($('#dialog-body [data-recruit-cfg="url"]')?.value || '').trim() || 'http://127.0.0.1:10392/mcp';
+    const token = ($('#dialog-body [data-recruit-cfg="token"]')?.value || '').trim();
+    const payload = { url };
+    if (token) payload.token = token;
+    try {
+      await run('recruitment', 'wechat.config', payload);
+      state.recruit.adding = { status: null, sessions: null, query: '', error: '' };
+      await renderRecruitAddBody();
+      toast('已保存，正在重新检测');
+    } catch (error) { toast(error.message || '保存配置失败', true); }
+  }
+
+  async function recheckRecruitAdd() {
+    if (!state.recruit.adding) return;
+    state.recruit.adding.status = null;
+    state.recruit.adding.sessions = null;
+    state.recruit.adding.error = '';
+    await renderRecruitAddBody();
+  }
+
+  async function addRecruitRoom(roomId, name) {
+    try {
+      await run('recruitment', 'sources.add', { roomId, name });
+      state.recruit.adding = null;
+      closeDialog();
+      const sourceId = `wechat:${roomId}`;
+      state.recruit.sourceId = sourceId;
+      state.recruit.page = 1;
+      toast('已添加微信群，正在读取最近消息…');
+      await reloadRecruitment();
+      const job = await runRecruitSync(sourceId);
+      if (job?.status === 'completed' || job?.status === 'cancelled') await openRecruitMessagesDialog(sourceId);
+    } catch (error) { toast(error.message || '添加失败', true); }
+  }
+
+  async function runRecruitSync(sourceId, { refreshChat = false } = {}) {
+    const source = state.recruit.sources.find((item) => item.id === sourceId);
+    if (!source) return null;
+    toast(`正在同步「${source.name}」，完成后会提示新增条数`);
+    let job = null;
+    try {
+      job = await run('recruitment', 'wechat.sync', { sourceId });
+      if (job?.status === 'completed') {
+        const filtered = job.filtered ? ` · 过滤无关 ${job.filtered} 条` : '';
+        toast(`拉取 ${job.pulled} 条${filtered} · 判招聘 ${job.matched} 条 · 新入库 ${job.ingested} 条${job.queued ? ` · 待确认 ${job.queued}` : ''}`);
+      } else if (job?.status === 'cancelled') {
+        toast(job.error || '同步已取消，游标保留', true);
+      } else {
+        toast(job?.error || '同步失败', true);
+      }
+    } catch (error) { toast(error.message || '同步失败', true); }
+    await reloadRecruitment();
+    if (refreshChat && state.recruit.chat?.sourceId === sourceId) await loadRecruitMessages();
+    return job;
+  }
+
+  const RECRUIT_CHAT_TYPE_FALLBACK = [
+    ['text', '文本'], ['image', '图片'], ['link', '链接'], ['quote', '引用'], ['chatHistory', '聊天记录'], ['file', '文件'],
+    ['emoji', '表情'], ['video', '视频'], ['voice', '语音'], ['location', '位置'], ['transfer', '转账'], ['redPacket', '红包'],
+    ['system', '系统'], ['voip', '通话'], ['other', '其他'],
+  ];
+
+  function recruitChatMessageText(message) {
+    const title = message.title && message.title !== message.content ? `${message.title}\n` : '';
+    if (Array.isArray(message.record_items) && message.record_items.length) {
+      const items = message.record_items.slice(0, 8).map((item) => [item.title, item.content, item.desc, item.summary].filter(Boolean).join('：') || '（空）').join('\n');
+      return `${title}${items}`.trim();
+    }
+    const body = `${title}${message.content || ''}`.trim();
+    if (message.render_type === 'image' && message.image_url) return `${body || '[图片]'}\n${message.image_url}`;
+    return body || `[${(RECRUIT_CHAT_TYPE_FALLBACK.find(([value]) => value === message.render_type) || [null, '消息'])[1]}]`;
+  }
+
+  function renderRecruitChatBody() {
+    const chat = state.recruit.chat;
+    const body = $('#recruit-chat-body');
+    if (!chat || !body) return;
+    if (chat.loading) { body.innerHTML = '<p class="filter-count">正在读取聊天记录…</p>'; return; }
+    if (chat.error) { body.innerHTML = `<div class="dialog-notice">读取聊天记录失败：${esc(chat.error)}</div>`; return; }
+    const data = chat.data || { messages: [], counts: {}, total: 0, all_total: 0, types: [], message_types: [] };
+    const optionList = (data.message_types?.length ? data.message_types.map((item) => [item.value, item.label]) : RECRUIT_CHAT_TYPE_FALLBACK);
+    const selected = new Set(data.types || []);
+    const defaultLabel = (value) => (optionList.find(([key]) => key === value) || [value, value])[1];
+    const chips = optionList.map(([value, label]) => {
+      const count = Number(data.counts?.[value] || 0);
+      return `<button class="filter-chip${selected.has(value) ? ' active' : ''}" data-recruit-msg-type="${esc(value)}">${esc(label)} ${count}</button>`;
+    }).join('');
+    const rows = (data.messages || []).map((message) => {
+      const time = parse(message.msg_time);
+      const url = /^https?:\/\//i.test(message.url || '') ? message.url : '';
+      return `<div class="recruit-chat-row" style="padding:8px 0;border-bottom:1px solid var(--line)">
+        <div class="row-meta"><span>${time ? `${monthDay(time)} ${clock(time)}` : '时间未知'}</span><span>${esc(message.sender || '未知发送者')}</span>${tag(defaultLabel(message.render_type), '')}</div>
+        <div class="row-excerpt" style="margin-top:4px;white-space:pre-wrap;word-break:break-all">${esc(recruitChatMessageText(message))}</div>
+        ${url ? `<div class="app-actions" style="margin-top:4px"><span class="spacer"></span>${btn('打开链接', 'small ghost', `data-live-open-url="${esc(url)}"`)}</div>` : ''}
+      </div>`;
+    }).join('');
+    const emptyHint = data.all_total
+      ? '当前筛选下没有消息，可以切换上面的消息类型。'
+      : '还没有缓存的消息原文。点「立即同步」拉取这个群最近 200 条消息；原文只保留 24 小时，过期后重新同步即可。';
+    body.innerHTML = `
+      <div class="dialog-notice">默认内置招聘筛选：只保留文本、图片、链接、引用、聊天记录、文件；红包、转账、系统消息、通话、位置、表情、视频、语音等默认不抽取。原文仅保留 24 小时。</div>
+      <div class="app-actions" style="margin-top:10px;flex-wrap:wrap;gap:6px">
+        ${chips}
+        <span class="spacer"></span>
+        ${btn('招聘默认', 'small ghost', 'data-recruit-msg-default')}
+        ${btn('全部显示', 'small ghost', 'data-recruit-msg-all')}
+      </div>
+      <div class="reading-preview live-scroll" style="padding:0;margin-top:8px;max-height:360px;overflow:auto">
+        ${rows ? rows : `<p class="filter-count" style="padding:10px 0">${emptyHint}</p>`}
+      </div>
+      <div class="app-actions" style="margin-top:10px">
+        <span class="filter-count">显示 ${Number(data.total || 0)} / 全部 ${Number(data.all_total || 0)} 条 · 第 ${1 + (chat.offset || 0) / 50} 页</span>
+        <button class="btn small" data-chat-step="-1" ${chat.offset ? '' : 'disabled'}>较新</button>
+        <button class="btn small" data-chat-step="1" ${data.has_more ? '' : 'disabled'}>较早</button>
+        <span class="spacer"></span>
+        ${btn('立即同步', 'small primary', 'data-live-recruit-chat-sync')}<button class="btn small ghost" data-batch-ai="chat">评估本页</button>
+        ${btn('关闭', 'small ghost', 'data-live-close')}
+      </div>`;
+    $$('.recruit-chat-row', body).forEach((row, index) => {
+      attachAnalysis(row, 'chat', recruitChatMessageText(data.messages[index]), { ...data.messages[index], sourceId: chat.sourceId });
+    });
+  }
+
+  async function loadRecruitMessages() {
+    const chat = state.recruit.chat;
+    if (!chat) return;
+    if (chat.lastTypes !== JSON.stringify(chat.types)) chat.offset = 0;
+    chat.loading = true;
+    chat.error = '';
+    renderRecruitChatBody();
+    try {
+      const offset = chat.offset || 0;
+      const payload = { sourceId: chat.sourceId, limit: 50, offset };
+      if (Array.isArray(chat.types)) payload.types = chat.types;
+      const result = await run('recruitment', 'wechat.messages', payload);
+      if (state.recruit.chat !== chat) return;
+      if (offset && !result.messages?.length) { chat.offset = 0; return loadRecruitMessages(); }
+      chat.data = result;
+      chat.types = result.types;
+      chat.lastTypes = JSON.stringify(chat.types);
+    } catch (error) {
+      if (state.recruit.chat !== chat) return;
+      chat.error = error.message || '读取失败';
+    }
+    chat.loading = false;
+    renderRecruitChatBody();
+  }
+
+  async function openRecruitMessagesDialog(sourceId, { types = null } = {}) {
+    const source = state.recruit.sources.find((item) => item.id === sourceId);
+    if (!source) return;
+    state.recruit.chat = { sourceId, types, data: null, loading: true, error: '' };
+    openDialog({
+      title: `聊天记录 · ${source.name}`,
+      desc: '只读本机已同步并缓存的微信群消息；类型筛选与 WeChatDataAnalysis 导出面板对齐，默认过滤红包、转账、系统消息等无关内容。',
+      hideFooter: true,
+      body: '<div id="recruit-chat-body"><p class="filter-count">正在读取聊天记录…</p></div>'
+    });
+    await loadRecruitMessages();
+  }
+
+  async function toggleRecruitChatType(type) {
+    const chat = state.recruit.chat;
+    if (!chat?.data) return;
+    const current = new Set(chat.data.types || []);
+    if (current.has(type)) current.delete(type); else current.add(type);
+    chat.types = [...current];
+    await loadRecruitMessages();
+  }
+
+  async function setRecruitChatTypes(mode) {
+    const chat = state.recruit.chat;
+    if (!chat?.data) return;
+    if (mode === 'default') chat.types = null;
+    else if (mode === 'all') chat.types = chat.data.message_types.map((item) => item.value);
+    await loadRecruitMessages();
+  }
+
+  /** 待确认队列：低置信度候选在这里人工核对，改公司/岗位/链接后再入库，或直接忽略。 */
+  async function openCandidateDialog(sourceId) {
+    const source = state.recruit.sources.find((item) => item.id === sourceId);
+    let result;
+    try { result = await run('recruitment', 'candidates.list', { sourceId, status: 'pending', limit: 100 }); }
+    catch (error) { toast(error.message || '读取待确认队列失败', true); return; }
+    const candidates = result.candidates || [];
+    const cards = candidates.map((candidate) => {
+      const fields = candidate.fields || {};
+      const confidence = Number(candidate.confidence);
+      const tone = confidence >= 0.85 ? 'green' : confidence >= 0.7 ? 'yellow' : 'red';
+      return `<div class="recruit-candidate" data-candidate-card="${esc(candidate.id)}">
+        <div class="row-title"><span class="confidence-dot is-${tone}"></span><strong>${esc(fields.company || '未识别公司')}</strong>
+          <span class="filter-count">置信度 ${Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : '—'}${candidate.reason ? ` · ${esc(candidate.reason)}` : ''}</span></div>
+        <div class="form-grid" style="margin-top:6px">
+          <label class="form-field"><span>公司</span><input data-candidate-field="company" value="${esc(fields.company || '')}"></label>
+          <label class="form-field"><span>岗位</span><input data-candidate-field="position" value="${esc(fields.position || '')}"></label>
+          <label class="form-field full"><span>网申链接</span><input data-candidate-field="apply_url" value="${esc(fields.apply_url || '')}"></label>
+        </div>
+        <p class="row-excerpt" style="margin:6px 0 0;white-space:pre-wrap">${esc(candidate.raw_snippet || '')}</p>
+        <div class="app-actions" style="margin-top:6px"><span class="filter-count">${esc(String(fields.msg_time || '').slice(0, 16).replace('T', ' '))}</span><span class="spacer"></span>${btn('忽略', 'small ghost', `data-live-candidate-reject="${esc(candidate.id)}"`)}${btn('确认入库', 'small primary', `data-live-candidate-confirm="${esc(candidate.id)}"`)}</div>
+      </div>`;
+    }).join('<hr style="border:0;border-top:1px solid var(--line);margin:10px 0">');
+    openDialog({
+      title: `待确认招聘${source ? ` · ${source.name}` : ''}`,
+      desc: '规则抽取置信度低于 0.7 的记录不会自动入库：核对后可改公司名/岗位/网申链接，再确认入库或忽略。',
+      hideFooter: true,
+      body: `${cards ? `<div style="max-height:420px;overflow:auto">${cards}</div>` : '<div class="dialog-notice">没有待确认的条目。低置信度的消息会出现在这里。</div>'}
+        <div class="app-actions" style="margin-top:10px"><span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}</div>`
+    });
+  }
+
+  async function resolveRecruitCandidate(id, action) {
+    const card = $(`#dialog-body [data-candidate-card="${id}"]`);
+    const payload = { id, action };
+    if (action === 'confirm' && card) {
+      const patch = {};
+      $$('[data-candidate-field]', card).forEach((input) => { patch[input.dataset.candidateField] = input.value.trim(); });
+      payload.patch = patch;
+    }
+    const sourceId = state.recruit.sourceId;
+    const drafts = new Map();
+    for (const input of $$('#dialog-body [data-candidate-field]')) {
+      drafts.set(input.closest('[data-candidate-card]').dataset.candidateCard + ':' + input.dataset.candidateField, input.value);
+    }
+    try {
+      await run('recruitment', 'candidates.resolve', payload);
+      toast(action === 'confirm' ? '已确认入库' : '已忽略');
+    } catch (error) { toast(error.message || '操作失败', true); return; }
+    await reloadRecruitment();
+    if (!card?.isConnected || sourceId !== state.recruit.sourceId) return;
+    const source = state.recruit.sources.find(item => item.id === sourceId);
+    if (!source || !Number(source.confirm_count)) { closeDialog(); return; }
+    await openCandidateDialog(sourceId);
+    for (const input of $$('#dialog-body [data-candidate-field]')) {
+      const key = input.closest('[data-candidate-card]').dataset.candidateCard + ':' + input.dataset.candidateField;
+      if (drafts.has(key)) input.value = drafts.get(key);
+    }
   }
 
   /* ------------------------------ 学习资料 / 成长档案 ------------------------------ */
@@ -2580,6 +3373,7 @@
       body: `<div class="dialog-notice">已记一次浏览；需要计入成长时再点「记为学过」。图片不会在阅读器里加载，避免相对路径越出资料目录。</div>
         <div class="reading-preview" style="padding:0;margin-top:10px"><pre style="white-space:pre-wrap;font:inherit;line-height:1.7;max-height:48vh;overflow:auto;margin:0">${esc(content.content || '（空文件）')}</pre></div>
         <div class="app-actions" style="margin-top:12px">
+          ${prepareTask('稍后复盘', '复盘 · ' + item.title, 'material', id)}
           ${btn('在外部打开', 'small ghost', `data-live-material-open="${esc(id)}"`)}
           ${btn('记为学过', 'small ghost', `data-live-material-study="${esc(id)}"`)}
           <span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}
@@ -2611,16 +3405,53 @@
         ${suggestion ? `<div class="dialog-notice">${item.company ? '' : `根据文件名建议归到「${esc(suggestion)}」；`}确认后会写入关联，之后改名或重扫都保留。</div>` : ''}
         <div class="form-grid">
           <label class="form-field"><span>资料类别</span><select data-live-material-kind-edit>${optionsOf(['interview', 'review'], item.kind || 'interview', (value) => value === 'review' ? '个人复盘' : '面经与学习')}</select></label>
-          <label class="form-field"><span>关联公司</span><select data-live-material-company-edit><option value="">不关联</option>${ordered.map((company) => `<option value="${esc(company.id)}"${String(company.id) === String(item.company?.id || suggested) ? ' selected' : ''}>${esc(company.name)}${candidates.includes(String(company.id)) ? '（可能是）' : ''}</option>`).join('')}</select></label>
-          ${hint ? `<div class="form-field full"><span>公司别名</span><div class="chips"><label class="filter-chip"><input type="checkbox" data-live-material-save-alias${item.company ? '' : ' checked'}> 把「${esc(hint)}」记为公司别名，之后同名文件自动关联</label></div></div>` : ''}
+          <label class="form-field"><span>关联公司</span><select data-live-material-company-edit><option value="">不关联</option>${ordered.map((company) => `<option value="${esc(company.id)}"${String(company.id) === String(item.company?.id || '') ? ' selected' : ''}>${esc(company.name)}${candidates.includes(String(company.id)) ? '（可能是）' : ''}</option>`).join('')}</select></label>
+          <details class="form-field full"><summary>＋ 新建公司</summary>
+            <input data-single-company placeholder="公司全称" maxlength="60" value="${esc(hint)}">
+            <button class="btn small" data-single-create>创建并选中</button>
+            <span>公司立即保存，本篇点“保存设置”后关联。</span>
+          </details>
+          ${hint ? `<label class="form-field full"><span><input type="checkbox" data-live-material-save-alias> 将「${esc(hint)}」登记为档案别名，后续扫描可使用</span></label>` : ''}
+          ${item.kind === 'review' ? `<label class="form-field full"><span>复盘体会（选填）</span><input data-review-note maxlength="300"></label>` : ''}
         </div>
         <div class="app-actions" style="margin-top:10px">
+          ${item.kind === 'review' ? btn('完成复盘', 'small', 'data-record-review') : ''}
           ${btn('保存设置', 'small primary', `data-live-material-save="${esc(id)}"`)}
           ${btn('学习历史', 'small ghost', `data-live-material-history="${esc(id)}"`)}
           ${btn('在外部打开', 'small ghost', `data-live-material-open="${esc(id)}"`)}
         </div>
         <div class="app-actions" style="margin-top:8px"><span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}</div>`
     });
+    const dialog = $('#dialog-body');
+    const create = $('[data-single-create]', dialog);
+    const select = $('[data-live-material-company-edit]', dialog);
+    create.onclick = async () => {
+      const name = $('[data-single-company]', dialog).value.trim();
+      if (!name) { toast('请填公司全称', true); return; }
+      create.disabled = true;
+      try {
+        const { company } = await run('learning-materials', 'company.create', { name, single: true });
+        select.add(new Option(company.name, company.id, false, true));
+        create.closest('details').open = false;
+        select.focus();
+        await refreshCompanyList();
+        renderCompanies();
+        toast('公司已创建，保存设置后关联本篇');
+      } catch (error) { toast(error.message, true); }
+      finally { create.disabled = false; }
+    };
+    const review = $('[data-record-review]', dialog);
+    if (review) {
+      const requestId = uuid();
+      review.onclick = async () => {
+        review.disabled = true;
+        try {
+          await run('learning-materials', 'material.record', { id, type: 'review', request_id: requestId, note: $('[data-review-note]', dialog).value.trim() });
+          review.textContent = '复盘已记录';
+          await refreshPluginViews();
+        } catch (error) { review.disabled = false; toast(error.message, true); }
+      };
+    }
   }
 
   async function saveMaterialMenu(id) {
@@ -2634,9 +3465,9 @@
       const current = materialById(id);
       const hint = current?.companyNameHint || '';
       if (companyId && saveAlias && hint) {
-        const bulk = await run('learning-materials', 'material.company.bulk', { text: hint, companyId, createAlias: true });
-        toast(`已关联 ${bulk.linked} 篇，并记下别名「${bulk.alias?.alias || hint}」`);
-      } else if (companyId !== String(current?.company?.id || '')) {
+        await run('learning-materials', 'company.alias.save', { companyId, alias: hint });
+      }
+      if (companyId !== String(current?.company?.id || '')) {
         await run('learning-materials', 'material.company', { id, companyId: companyId || null });
       }
       closeDialog();
@@ -2645,19 +3476,43 @@
     } catch (error) { toast(error.message, true); }
   }
 
-  async function openMaterialHistory(id) {
+  async function openMaterialHistory(id, page = 0) {
     const item = materialById(id);
     try {
-      const rows = await run('learning-materials', 'material.history', { id });
+      const { rows, total, count } = await run('learning-materials', 'material.history', { id, page, limit: 15 });
       openDialog({
         title: `学习历史：${item?.title || ''}`,
-        desc: `${rows.length} 条学习 / 复盘记录`,
+        desc: `${total} 条学习 / 复盘记录`,
         hideFooter: true,
         body: `<div class="list-card">${rows.length ? rows.map((row) => {
           const at = parse(row.at);
-          return `<div class="list-row"><span class="date-cell">${at ? `${monthDay(at)} ${clock(at)}` : ''}</span><div class="row-main"><div class="row-title"><span>${row.type === 'review' ? '完成复盘' : '记为学过'}</span>${tag(row.type === 'review' ? '复盘' : '学习', row.type === 'review' ? 'violet' : 'green')}</div><div class="row-meta"><span>${esc(row.note || '')}</span></div></div></div>`;
-        }).join('') : emptyState('还没有学习记录')}</div><div class="app-actions" style="margin-top:12px"><span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}</div>`
+          return `<div class="list-row"><span class="date-cell">${at ? `${monthDay(at)} ${clock(at)}` : ''}</span><div class="row-main"><div class="row-title"><span>${row.type === 'review' ? '完成复盘' : '记为学过'}</span>${tag(row.type === 'review' ? '复盘' : '学习', row.type === 'review' ? 'violet' : 'green')}</div><div class="row-meta"><span>${esc(row.note || '')}</span></div></div><button class="btn small ghost" data-correct-study="${rows.indexOf(row)}">更正</button></div>`;
+        }).join('') : emptyState('还没有学习记录')}</div><div class="app-actions" style="margin-top:12px">
+        <button class="btn small" data-study-prev ${page ? '' : 'disabled'}>上一页</button>
+        ${page + 1} / ${count || 1}
+        <button class="btn small" data-study-next ${page + 1 < count ? '' : 'disabled'}>下一页</button>
+        <span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}</div>`
       });
+      $('[data-study-prev]').onclick = () => openMaterialHistory(id, page - 1);
+      $('[data-study-next]').onclick = () => openMaterialHistory(id, page + 1);
+      for (const button of document.querySelectorAll('[data-correct-study]')) button.onclick = () => {
+        const row = rows[Number(button.dataset.correctStudy)];
+        const date = new Date(row.at);
+        const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 23);
+        openDialog({ title: '更正学习历史', hideFooter: true,
+          body: `<label class="form-field">时间<input type="datetime-local" step="0.001" data-study-time value="${local}"></label>
+          <label class="form-field">体会<textarea maxlength="2000" data-study-note>${esc(row.note || '')}</textarea></label>
+          <div class="app-actions"><button class="btn" data-study-back>返回</button><button class="btn primary" data-study-save>保存更正</button></div>` });
+        $('[data-study-back]').onclick = () => openMaterialHistory(id, page);
+        $('[data-study-save]').onclick = async () => {
+          try {
+            await run('learning-materials', 'material.history', { id, actionId: row.id, at: new Date($('[data-study-time]').value).toISOString(),
+              note: $('[data-study-note]').value, originalAt: row.at, originalNote: row.note });
+            await refreshPluginViews();
+            await openMaterialHistory(id, page);
+          } catch (error) { toast(error.message, true); }
+        };
+      };
     } catch (error) { toast(error.message, true); }
   }
 
@@ -2672,7 +3527,7 @@
         <div class="list-card">${roots.length ? roots.map((root) => {
           const at = parse(root.scanned_at);
           const pattern = root.name_pattern ? '自定义正则' : '默认：公司-岗位-轮次-用途';
-          return `<div class="list-row"><div class="row-main"><div class="row-title"><span>${esc(root.name || root.path)}</span>${root.active === 0 ? tag('已移除', '') : ''}${root.error ? tag('扫描失败', 'red') : ''}</div><div class="row-meta"><span>${esc(root.path)}</span><span>${root.kind === 'review' ? '个人复盘' : '面经与学习'}</span><span>${root.recursive ? '包含子目录' : '仅当前目录'}</span><span>${at ? `扫描于 ${monthDay(at)} ${clock(at)}` : '尚未扫描'}</span></div><div class="row-meta"><span>文件名正则：${esc(pattern)}</span></div>${root.error ? `<div class="row-meta" style="color:var(--red)">${esc(root.error)}</div>` : ''}</div><div class="row-actions">${btn('文件名正则', 'small ghost', `data-live-root-pattern-edit="${esc(root.id)}"`)}${btn('扫描', 'small', `data-live-root-scan="${esc(root.id)}"`)}${btn('移除', 'small ghost', `data-live-root-remove="${esc(root.id)}"`)}</div></div>`;
+          return `<div class="list-row"><div class="row-main"><div class="row-title"><span>${esc(root.name || root.path)}</span>${root.active === 0 ? tag('已移除', '') : ''}${root.error ? tag('扫描失败', 'red') : ''}</div><div class="row-meta"><span>${esc(root.path)}</span><span>${root.kind === 'review' ? '个人复盘' : '面经与学习'}</span><span>${root.recursive ? '包含子目录' : '仅当前目录'}</span><span>${at ? `扫描于 ${monthDay(at)} ${clock(at)}` : '尚未扫描'}</span></div><div class="row-meta"><span>文件名正则：${esc(pattern)}</span></div>${root.error ? `<div class="row-meta" style="color:var(--red)">${esc(root.error)}</div>` : ''}</div><div class="row-actions">${btn('重绑目录', 'small ghost', `data-rebind="${esc(root.id)}"`)}${btn('文件名正则', 'small ghost', `data-live-root-pattern-edit="${esc(root.id)}"`)}${btn('扫描', 'small', `data-live-root-scan="${esc(root.id)}"`)}${btn('移除', 'small ghost', `data-live-root-remove="${esc(root.id)}"`)}</div></div>`;
         }).join('') : emptyState('还没有关联目录')}</div>
         <div class="form-grid" style="margin-top:12px">
           <label class="form-field full"><span>目录路径</span><div class="filter-row" style="gap:8px"><input class="control" data-live-root-path placeholder="选择目录后自动填入" readonly><button class="btn small" data-live-root-pick>选择目录…</button></div></label>
@@ -2818,7 +3673,7 @@
     });
   }
 
-  const GROWTH_CATEGORY_LABEL = { first: '首次经历', cumulative: '积累进展', focus: '重点提升', personal: '成长时刻', turning: '重新开始' };
+  const GROWTH_CATEGORY_LABEL = { first: '首次经历', cumulative: '积累进展', focus: '重点提升', study: '学习与复盘', personal: '成长时刻', turning: '重新开始' };
   const GROWTH_CATEGORY_TONE = { first: 'blue', cumulative: 'green', focus: 'violet', personal: '', turning: 'blue' };
 
   /** 成就解锁记录可能来自插件快照，也可能来自旧库；来源统一在这里取。 */
@@ -2833,7 +3688,7 @@
   }
 
   /**
-   * 成长足迹只保留三类东西：
+   * 学习与复盘使用每次学习记录和复盘事实，避免重复展示首次学习统计。
    * - 重点提升：真正完成的 Top Todo；
    * - 成长时刻：自己手动记下的事情；
    * - 首次经历 / 积累进展 / 重新开始：直接展示成就完成，不再重复求职日程里的普通记录。
@@ -2848,6 +3703,12 @@
         const key = String(fact.subject || fact.id);
         const previous = completedTodos.get(key);
         if (!previous || (parse(fact.at) || 0) > (parse(previous.at) || 0)) completedTodos.set(key, fact);
+      } else if (fact.type === 'study.session' || fact.type === 'review.completed') {
+        rows.push({
+          kind: 'fact', fact, at: fact.at, category: 'study',
+          title: fact.data?.title || '学习资料',
+          description: [fact.type === 'study.session' ? '学过资料' : '完成复盘', fact.data?.note].filter(Boolean).join(' · ')
+        });
       } else if (String(fact.type).startsWith('personal.')) {
         rows.push({
           kind: 'fact', fact, at: fact.at, category: 'personal',
@@ -2937,7 +3798,7 @@
       stats.reviews ?? new Set(facts.filter((fact) => fact.type === 'review.completed').map((fact) => fact.subject)).size,
       rowsAll.length
     ];
-    if (!['', 'first', 'cumulative', 'focus', 'personal', 'turning'].includes(state.growthCategory)) state.growthCategory = '';
+    if (!Object.hasOwn(GROWTH_CATEGORY_LABEL, state.growthCategory)) state.growthCategory = '';
     const rows = rowsAll.filter((row) => {
       if (state.growthCategory && row.category !== state.growthCategory) return false;
       return inRange(row.at, state.growthFrom, state.growthTo);
@@ -2973,11 +3834,12 @@
             <option value="first"${state.growthCategory === 'first' ? ' selected' : ''}>首次经历</option>
             <option value="cumulative"${state.growthCategory === 'cumulative' ? ' selected' : ''}>积累进展</option>
             <option value="focus"${state.growthCategory === 'focus' ? ' selected' : ''}>重点提升</option>
+            <option value="study"${state.growthCategory === 'study' ? ' selected' : ''}>学习与复盘</option>
             <option value="personal"${state.growthCategory === 'personal' ? ' selected' : ''}>成长时刻</option>
             <option value="turning"${state.growthCategory === 'turning' ? ' selected' : ''}>重新开始</option>
           </select>
           ${btn(dateLabel(state.growthFrom, state.growthTo), 'small ghost', 'data-live-growth-date')}
-          <span class="spacer"></span>${btn('记录成长时刻', 'small', 'data-live-growth-moment')}${btn('成长设置', 'small ghost', 'data-live-growth-settings')}${btn('清空筛选', 'small ghost', 'data-live-growth-clear')}
+          <span class="spacer"></span>${btn('回收站', 'small ghost', 'data-growth-bin')}${btn('记录成长时刻', 'small', 'data-live-growth-moment')}${btn('成长设置', 'small ghost', 'data-live-growth-settings')}${btn('清空筛选', 'small ghost', 'data-live-growth-clear')}
         </div></div>
         <div class="live-scroll growth-scroll" data-live-growth-scroll="history">${rows.length ? renderGrowthTimeline(rows) : emptyState(rowsAll.length ? '这个条件下没有成长记录' : '还没有成长足迹：完成一个重点事项或记下一个成长时刻，会出现在这里。')}</div>
       </div>
@@ -3023,7 +3885,8 @@
           const at = parse(row.at);
           let source = '';
           if (row.kind === 'fact') {
-            if (growthFactSource(row.fact)) source = `<button class="source-link" data-live-growth-source="${esc(row.fact.id)}">查看来源 →</button>`;
+            if (row.fact.type === 'personal.moment') source = btn('编辑', 'small ghost', `data-edit-moment="${esc(row.fact.id)}"`);
+            else if (growthFactSource(row.fact)) source = `<button class="source-link" data-live-growth-source="${esc(row.fact.id)}">查看来源 →</button>`;
           } else if (row.source) {
             const item = row.source;
             const sourceButton = (source) => `<button class="source-link" data-live-growth-fact="${esc(source.fact_id || '')}" data-live-growth-kind="${esc(source.kind || '')}" data-live-growth-target="${esc(source.id || '')}" data-live-growth-message="${esc(source.message_id || '')}" data-live-growth-title="${esc(source.title || '')}" data-live-growth-at="${esc(source.at || '')}">${esc(source.title || source.id || '查看来源')}${source.at ? ` · ${monthDay(parse(source.at))}` : ''} →</button>`;
@@ -3214,7 +4077,7 @@
       title: rule.title,
       desc: `${GROWTH_CATEGORY_LABEL[rule.category] || rule.category} · ${unlock ? '已获得' : Number(rule.progress || 0) ? '进行中' : '未解锁'}${String(id) === 'return' && sources.length > 1 ? ` · 共 ${sources.length} 次` : ''}`,
       hideFooter: true,
-      body: `<div class="dialog-notice">${esc(rule.description || '')}</div>
+      body: `${occurrences.map(entry => btn('撤销成就 · ' + String(entry.occurred_at || '').slice(0,10), 'small ghost', `data-revoke-growth="${esc(entry.key)}"`)).join('')}<div class="dialog-notice">${esc(rule.description || '')}</div>
         <div class="progress" style="margin:12px 0"><i style="width:${Math.round((Math.min(Number(rule.progress || 0), Number(rule.target || 1)) / Number(rule.target || 1)) * 100)}%"></i></div>
         <div class="form-grid">${field('进度', `${Math.min(Number(rule.progress || 0), Number(rule.target || 1))} / ${Number(rule.target || 1)}`)}${field('解锁时间', unlock?.occurred_at ? `${fullDay(parse(unlock.occurred_at))} ${clock(parse(unlock.occurred_at))}` : '尚未解锁')}</div>
         ${sources.length ? `<div class="section-title" style="margin-top:12px"><p>来源记录</p></div><div class="stack">${sources.map((source) => `<button class="source-link" data-live-growth-fact="${esc(source.fact_id || '')}" data-live-growth-kind="${esc(source.kind || '')}" data-live-growth-target="${esc(source.id || '')}" data-live-growth-message="${esc(source.message_id || '')}" data-live-growth-title="${esc(source.title || '')}" data-live-growth-at="${esc(source.at || '')}">${esc(source.title || source.id || '')}${source.at ? ` · ${monthDay(parse(source.at))}` : ''} →</button>`).join('')}</div>` : ''}
@@ -3234,10 +4097,10 @@
     });
   }
 
-  function openGrowthMoment() {
+  function openGrowthMoment(moment = null) {
     const now = new Date();
     openDialog({
-      title: '记录成长时刻',
+      title: moment ? '编辑成长时刻' : '记录成长时刻',
       desc: '只写下你愿意回顾的一句话，不参与任务完成判定',
       hideFooter: true,
       body: `<div class="form-grid">
@@ -3250,6 +4113,25 @@
         <span class="spacer"></span>${btn('保存', 'small primary', 'data-live-moment-save')}${btn('取消', 'small ghost', 'data-live-close')}
       </div>`
     });
+    const save = $('[data-live-moment-save]');
+    if (moment) {
+      $('[data-live-moment-title]').value = moment.data.title || '';
+      $('[data-live-moment-note]').value = moment.data.note || '';
+      $('[data-live-moment-at]').value = localInput(moment.at);
+      save.dataset.momentId = moment.id;
+      const remove = document.createElement('button');
+      remove.className = 'btn small ghost';
+      remove.textContent = '删除';
+      remove.onclick = async () => {
+        if (!window.confirm('删除这条个人时刻？已获得的成就会保留。')) return;
+        try {
+          await run('growth-archive', 'growth.moment.edit', { id: moment.id, remove: true });
+          closeDialog();
+          await refreshPluginViews();
+        } catch (error) { toast(error.message, true); }
+      };
+      save.before(remove);
+    }
   }
 
   async function saveGrowthMoment() {
@@ -3260,7 +4142,9 @@
     const at = $('[data-live-moment-at]', dialog).value;
     if (!title) { toast('先写一句这一刻', true); return; }
     try {
-      await run('growth-archive', 'growth.moment', { title, note, at: at ? new Date(at).toISOString() : undefined });
+      const id = $('[data-live-moment-save]', dialog).dataset.momentId;
+      const date = at ? new Date(at).toISOString() : undefined;
+      await run('growth-archive', id ? 'growth.moment.edit' : 'growth.moment', { id, title, note, occurred_at: date, at: date });
       closeDialog();
       toast('已记下这一刻');
       await refreshPluginViews();
@@ -3583,7 +4467,7 @@
       title: `卸载「${plugin?.name || id}」？`,
       desc: '卸载将移除入口并使授权失效。可选择保留插件私有数据。',
       hideFooter: true,
-      body: `<div class="dialog-notice">${plugin?.origin === 'user' ? '将删除本机插件目录。当前版本不支持重新下载，请先确认你保留了原始安装包。' : '客户端保留内置副本，可在插件管理中离线恢复。'}</div>
+      body: `<div class="dialog-notice">${plugin?.origin === 'user' ? '将删除本机插件目录。当前版本不支持重新下载，请先确认你保留了原始安装包。' : '客户端保留内置副本，可在插件中心中离线恢复。'}</div>
         <label class="form-field full" style="margin-top:12px"><span>本机插件数据</span><select data-live-uninstall-data>
           <option value="false">保留（推荐）· 只关闭入口，之后可恢复</option>
           <option value="true">同时清除插件私有数据与配置</option>
@@ -3924,7 +4808,7 @@
 
   const SETTINGS_TABS = [
     ['general', '常规与外观'], ['mail', '邮箱与读取'], ['notify', '通知'],
-    ['business', '业务设置'], ['data', '数据与备份'], ['plugins', '插件管理'], ['store', '插件商店'], ['logs', '运行记录']
+    ['business', '业务设置'], ['data', '数据与备份'], ['plugins', '插件中心'], ['logs', '运行记录'], ['about', '关于 Archisles']
   ];
 
   function settingsRow(title, desc, control) {
@@ -3942,8 +4826,1113 @@
     return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${clock(date)}`;
   }
 
+  const LOCAL_PERMISSION_MEANINGS = {
+    'storage.self': '在自己的插件空间保存数据（最多 5 MiB）',
+    'ui.toast': '显示一条简短提示',
+    'ui.confirm': '请求你确认一次操作',
+    'ui.setActions': '在插件页顶部添加操作按钮（最多 3 个）',
+    'ui.setBadge': '在左侧导航显示数字角标',
+  };
+
+  let localGuidePromise = null;
+  let localBound = null;
+  let localCloseBound = null;
+  function localGuide() {
+    localGuidePromise ||= bridge.localGuide().catch((error) => { localGuidePromise = null; throw error; });
+    return localGuidePromise;
+  }
+  async function copyLocalText(text, message) {
+    if (!text) return;
+    try { await bridge.copyText(text); toast(message); }
+    catch (error) { toast(error.message || '复制失败', true); }
+  }
+  function bindLocalDialog(handler) {
+    const dialog = $('#prototype-dialog');
+    if (!dialog) return;
+    if (localBound) dialog.removeEventListener('click', localBound, true);
+    if (localCloseBound) dialog.removeEventListener('close', localCloseBound);
+    const closeHandler = () => {
+      // 复用的对话框可能在同一轮里关闭后立即打开下一个弹窗，旧 close 事件到达时 dialog.open 仍为 true，不能清掉新绑定。
+      if (dialog.open) return;
+      dialog.removeEventListener('click', handler, true);
+      if (localBound === handler) localBound = null;
+      if (localCloseBound === closeHandler) localCloseBound = null;
+    };
+    localBound = handler;
+    localCloseBound = closeHandler;
+    dialog.addEventListener('click', handler, true);
+    dialog.addEventListener('close', closeHandler);
+  }
+  function localStatus(p) {
+    if (p.blocked) return { label: '已封禁', tone: 'red', hint: '已命中封禁清单：' + p.blocked };
+    if (!p.installed) return { label: '已卸载 · 数据保留', tone: 'amber', hint: '运行副本和授权已移除，旧数据仍保留在本机。重新导入同一实例且内容未变化时，确认后会继续使用这份数据。' };
+    if (p.tampered) return { label: '文件被改动，已停用', tone: 'red', hint: '快照文件被改动，需要重新导入并再次确认授权。' };
+    if (!p.authorized) return { label: '授权已撤销', tone: '', hint: '需要重新导入并再次确认后才能启用；已保存的数据仍保留。' };
+    if (p.enabled) return { label: '已启用', tone: 'green', hint: '' };
+    return { label: '已停用', tone: '', hint: '页面和后台已停止，已保存的数据仍保留。' };
+  }
+  function localUsageMarkup(p) {
+    const usage = Math.max(0, Number(p.usage) || 0);
+    const percent = Math.min(100, Math.round(usage / 5242880 * 100));
+    return `<span class="local-usage"><span class="local-usage-track"><i style="width:${percent}%"></i></span><span class="local-usage-text">${(usage / 1048576).toFixed(2)} / 5 MiB</span></span>`;
+  }
+  function localPluginRow(p) {
+    const status = localStatus(p);
+    const control = (action, title, tone = 'primary') => btn(title, 'small ' + tone, `data-community-command="${action}" data-plugin-id="${esc(p.id)}"`);
+    const open = p.enabled && p.pages?.[0] ? btn('打开', 'small primary', `data-community-open="${esc(p.id + '/' + p.pages[0].id)}"`) : '';
+    const enable = p.installed && p.authorized && !p.tampered && !p.blocked && !p.enabled ? control('enable', '启用') : '';
+    const reimport = !p.blocked && (!p.installed || !p.authorized || p.tampered) ? btn('重新导入', 'small primary', `data-local-reimport="${esc(p.id)}"`) : '';
+    const manage = btn('管理', 'small ghost', `data-local-manage="${esc(p.id)}"`);
+    const problem = p.blocked || p.tampered || !p.authorized || !p.installed ? `<br><span class="local-row-hint">${esc(status.hint)}</span>` : '';
+    return settingsRow(`${esc(p.name)} <span class="filter-count">v${esc(p.version)}</span> ${tag('本地', 'amber')} ${tag(status.label, status.tone)}`,
+      `来源：${esc(p.localSource || '本地文件')} · 仅在本机运行，不联网、不上传。${problem}` +
+      `<div class="local-row-meta">${localUsageMarkup(p)}<span>${p.pages?.length ? `${p.pages.length} 个页面` : '无页面'}</span><span>${p.permissions.length ? p.permissions.length + ' 项权限' : '无额外权限'}</span></div>`,
+      `<div class="app-actions local-row-actions">${open || enable || reimport}${manage}</div>`);
+  }
+
+  function openLocalImportChooser({ reimportOf = null, onInstalled = null, onCancel = null } = {}) {
+    openDialog({
+      title: reimportOf ? '重新导入本地插件' : '导入本地插件', desc: '选择文件夹或 ZIP；导入前只检查文件，不会执行来稿代码。', hideFooter: true,
+      body: `<div class="dialog-notice">本地插件来自本机文件，未经商店审核，仅在本机使用。请只导入你信任的来源。</div>
+        <div class="app-actions" style="margin-top:12px">
+          <button class="btn small primary" data-local-pick="folder">选择文件夹</button>
+          <button class="btn small" data-local-pick="zip">选择 ZIP 文件</button>
+          <span class="spacer"></span><button class="btn small ghost" data-local-pick="cancel">取消</button>
+        </div>`,
+    });
+    bindLocalDialog((event) => {
+      const pick = event.target.closest('[data-local-pick]');
+      if (!pick) return;
+      event.preventDefault();
+      if (pick.dataset.localPick === 'cancel') { closeDialog(); onCancel?.(); return; }
+      void runLocalInspect(pick.dataset.localPick, { reimportOf, onInstalled, onCancel });
+    });
+  }
+
+  async function runLocalInspect(kind, { reimportOf = null, onInstalled = null, onCancel = null, path = null, sample = null } = {}) {
+    try {
+      toast('正在检查插件文件…');
+      const result = await window.communityShell.request({
+        type: 'localInspect', kind,
+        ...(reimportOf ? { reimportOf } : {}),
+        ...(path ? { path } : {}),
+        ...(sample ? { sample } : {}),
+      });
+      if (result.status === 'cancelled') { onCancel?.(); return; }
+      if (result.status === 'problems') { showLocalProblems(result, { reimportOf, onInstalled, onCancel }); return; }
+      showLocalConfirm(result.candidate, { onInstalled, onCancel });
+    } catch (error) { toast(error.message || '检查插件失败', true); }
+  }
+
+  function showLocalProblems(result, ctx = {}) {
+    openDialog({
+      title: '插件检查未通过', desc: '没有启用，也没有执行任何来稿代码。', hideFooter: true,
+      body: `<div class="dialog-notice">请把下面的位置和原因一起交给制作插件的 AI 修改，然后重新导出完整的文件夹或 ZIP。</div>
+        <ul class="local-problems">${result.problems.map((item) => `<li><strong>${esc(item.path)}</strong>：${esc(item.reason)}</li>`).join('')}</ul>
+        ${result.submissionHint ? '<p>如果它是满足商店契约的作品，可以调整后通过插件中心「我的投稿」送审；当前为本机模拟收件。</p>' : ''}
+        <div class="app-actions">
+          <button class="btn small primary" data-local-copy-fix>复制修复说明</button>
+          <button class="btn small" data-local-choose-again>重新选择文件</button>
+          <span class="spacer"></span><button class="btn small ghost" data-local-problem-close>关闭</button>
+        </div>`,
+    });
+    bindLocalDialog((event) => {
+      if (event.target.closest('[data-local-copy-fix]')) { event.preventDefault(); void copyLocalText(result.fixText, '修复说明已复制，可发给 AI 修改'); }
+      else if (event.target.closest('[data-local-choose-again]')) { event.preventDefault(); openLocalImportChooser(ctx); }
+      else if (event.target.closest('[data-local-problem-close]')) { event.preventDefault(); closeDialog(); ctx.onCancel?.(); }
+    });
+  }
+
+  function showLocalConfirm(candidate, ctx = {}) {
+    const existing = candidate.existing;
+    const changed = !existing || candidate.contentChanged;
+    const keepDisabled = existing && (!candidate.dataVersionCompatible || !candidate.contentChanged);
+    const permissionRows = candidate.permissions.map((row) => `<li><strong>${esc(row.name)}</strong>：${esc(row.declared || row.meaning)}${row.declared && row.declared !== row.meaning ? `<br><small>${esc(row.meaning)}</small>` : ''}</li>`).join('');
+    const warnings = candidate.warnings.length ? `<h4>提交审核前需补齐</h4><ul>${candidate.warnings.map((item) => `<li>${esc(item.path)}：${esc(item.reason)}</li>`).join('')}</ul><p>这些只影响以后分享上架，不影响本地自用。</p>` : '';
+    const conflict = candidate.storeConflict ? `<div class="dialog-notice">商店已安装同 ID 版本「${esc(candidate.storeConflict.name)}」${candidate.storeConflict.version ? ' v' + esc(candidate.storeConflict.version) : ''}${candidate.storeConflict.enabled ? '（当前已启用）' : ''}。确认后会先停用商店版本并清理活动会话；本地版本独立授权，不会接管商店数据。商店版本重新启用时仍按原规则校验。</div>` : '';
+    const reimport = existing ? `<div class="dialog-notice">${existing.installed === false && !candidate.contentChanged
+      ? '该插件当前已卸载，旧数据和实例记录仍保留。确认后会恢复同一实例、重新授权并继续使用现有数据。'
+      : `将替换本地实例 ${esc(existing.instance)}：版本 ${esc(existing.version)} → ${esc(candidate.version)}；${candidate.contentChanged ? '内容已变化，需要重新确认授权' : '内容未变化'}。`}${candidate.permissionsAdded.length ? '新增权限：' + esc(candidate.permissionsAdded.join('、')) + '。' : ''}${candidate.permissionsRemoved.length ? '移除权限：' + esc(candidate.permissionsRemoved.join('、')) + '。' : ''}</div>
+        ${candidate.contentChanged
+    ? (candidate.dataVersionCompatible ? '' : `<p>数据版本 ${esc(existing.dataVersion)} → ${esc(candidate.dataVersion)} 不兼容，只能使用空数据试启动。</p>`)
+    : '<p>内容未变化，确认后会重新授权并启用当前实例，保留现有数据。</p>'}` : '';
+    openDialog({
+      title: `${existing ? '确认重新导入并启用' : '确认并启用'}「${candidate.name}」？`,
+      desc: `本地 · 未经商店审核 · v${candidate.version} · ${candidate.fileCount} 个文件`, hideFooter: true,
+      body: `<div class="local-detail local-confirm">
+          <div class="dialog-notice"><strong>此插件未经商店审核，仅在本机使用。</strong>请确认你信任它的来源，并核对下面的权限。</div>
+          ${conflict}${reimport}
+          <h4>插件信息</h4>
+          <p>manifest.json 是插件说明，runtime.js 是后台逻辑，ui/ 里是页面文件；只有下面列出的静态文件会被复制。</p>
+          <ul class="local-meta">
+            <li>插件 ID：${esc(candidate.pluginId)}</li>
+            <li>版本：v${esc(candidate.version)} · 数据版本 ${esc(candidate.dataVersion)}</li>
+            <li>来源：${esc(candidate.sourceLabel)} · ${candidate.fileCount} 个文件 · ${(candidate.totalBytes / 1024).toFixed(1)} KiB</li>
+          </ul>
+          <details><summary>文件清单</summary><ul>${candidate.files.map((file) => `<li>${esc(file.path)} · ${file.size} 字节</li>`).join('')}</ul></details>
+          <h4>申请的权限与说明</h4><ul class="local-permission-list">${permissionRows || '<li>无额外权限</li>'}</ul>
+          ${warnings}
+          ${existing && candidate.contentChanged ? `<div class="setting-row"><div><h4>数据</h4><p>默认使用空数据试启动；保留旧数据须明确勾选并通过数据版本检查。试启动失败时保留原版本与原数据。</p></div><div class="settings-control"><label><input type="checkbox" data-local-keep ${keepDisabled ? 'disabled' : ''}> 保留旧数据${keepDisabled ? '（数据版本不兼容）' : ''}</label></div></div>` : ''}
+          <p class="local-confirm-error" data-local-confirm-error hidden></p>
+          <div class="app-actions" data-local-error-actions hidden><button class="btn small ghost" data-local-copy-error>复制失败信息</button></div>
+          <div class="app-actions" style="margin-top:4px">
+            <span class="spacer"></span>
+            <button class="btn small ghost" data-local-confirm-cancel>取消</button>
+            <button class="btn small primary" data-local-confirm>${existing ? '确认重新导入并启用' : '确认并启用'}</button>
+          </div>
+        </div>`,
+    });
+    let failureMessage = '';
+    bindLocalDialog((event) => {
+      const dialog = $('#prototype-dialog');
+      if (event.target.closest('[data-local-copy-error]')) {
+        event.preventDefault();
+        void copyLocalText(`本地插件启用失败（${candidate.pluginId} v${candidate.version}）\n${failureMessage}\n请把这条信息发给制作插件的 AI，修改后重新导出完整的文件夹或 ZIP 再导入。`, '失败信息已复制，可发给 AI 修改');
+        return;
+      }
+      if (event.target.closest('[data-local-confirm-cancel]')) {
+        event.preventDefault();
+        void window.communityShell.request({ type: 'localCancel', token: candidate.token }).catch(() => {});
+        closeDialog();
+        ctx.onCancel?.();
+        return;
+      }
+      const confirm = event.target.closest('[data-local-confirm]');
+      if (!confirm) return;
+      event.preventDefault();
+      confirm.disabled = true;
+      const keep = !!$('[data-local-keep]', dialog)?.checked;
+      void window.communityShell.request({ type: 'localConfirm', token: candidate.token, keepOldData: keep, disableStore: !!candidate.storeConflict })
+        .then(async (plugin) => {
+          closeDialog();
+          toast(`已启用「${plugin.name}」 · 本地 · 未经商店审核`);
+          await window.communityShell.refresh(true);
+          ctx.onInstalled?.(plugin);
+        })
+        .catch((error) => {
+          confirm.disabled = false;
+          failureMessage = error.message || '未能启用该插件';
+          const note = $('[data-local-confirm-error]', dialog);
+          if (note) { note.hidden = false; note.textContent = failureMessage; }
+          const actions = $('[data-local-error-actions]', dialog);
+          if (actions) actions.hidden = false;
+          toast(failureMessage, true);
+        });
+    });
+  }
+
+  function confirmLocalUninstall(p) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+        if (value !== null) closeDialog();
+      };
+      openDialog({
+        title: `卸载「${p.name}」？`,
+        desc: '卸载会移除运行副本和授权；已保存的数据默认保留。', hideFooter: true,
+        body: `<div class="dialog-notice">若只是暂时不用，建议用「停用」，之后启用即可继续使用。卸载后重新导入同一插件且内容未变化时，确认后会继续使用这份数据。</div>
+          <label class="local-check"><input type="checkbox" data-local-uninstall-clear><span><strong>同时清除已保存的数据</strong><small>勾选后会删除此插件的本机数据，无法恢复。</small></span></label>
+          <div class="app-actions local-dialog-actions"><span class="spacer"></span><button class="btn small ghost" data-local-remove-cancel>取消</button><button class="btn small primary" data-local-remove-confirm>确认卸载</button></div>`,
+      });
+      const dialog = $('#prototype-dialog');
+      bindLocalDialog((event) => {
+        if (event.target.closest('[data-local-remove-cancel]')) { event.preventDefault(); finish(null); closeDialog(); return; }
+        if (event.target.closest('[data-local-remove-confirm]')) {
+          event.preventDefault();
+          finish($('[data-local-uninstall-clear]', dialog)?.checked === true);
+        }
+      });
+      dialog.addEventListener('close', () => finish(null), { once: true });
+    });
+  }
+  async function runLocalDetailAction(p, action, value = false, clear = false) {
+    try {
+      await window.communityShell.configure(p.id, action, value, clear);
+      if (action === 'uninstall') {
+        closeDialog();
+        toast(clear ? `已卸载「${p.name}」并清除数据` : `已卸载「${p.name}」，数据已保留，可重新导入继续使用`);
+        return;
+      }
+      if (action === 'clear') { closeDialog(); toast(`已清除「${p.name}」的数据`); return; }
+      if (action === 'revoke') toast('已撤销授权，数据仍保留');
+      if (action === 'enable') toast(`已启用「${p.name}」`);
+      if (action === 'disable') toast(`已停用「${p.name}」`);
+      const fresh = await window.communityShell.request({ type: 'details', pluginId: p.id });
+      localDetailsDialog(fresh);
+    } catch (error) { toast(error.message || '操作失败', true); }
+  }
+  function localDetailsDialog(p) {
+    const status = localStatus(p);
+    const usage = Math.max(0, Number(p.usage) || 0);
+    const permissionRows = (p.permissions || []).map((name) => `<li><strong>${esc(name)}</strong>：${esc(LOCAL_PERMISSION_MEANINGS[name] || '')}</li>`).join('');
+    const audit = (p.audit || []).map((row) => `<p>${esc(timeText(row.at) + ' · ' + row.request + ' · ' + row.result)}</p>`).join('');
+    const logs = (p.logs || []).map((row) => `<p>${esc(timeText(row.at) + ' · ' + row.message)}</p>`).join('');
+    const canOpen = p.enabled && p.pages?.[0];
+    const canEnable = p.installed && p.authorized && !p.tampered && !p.blocked && !p.enabled;
+    const canDisable = p.enabled;
+    const canReimport = !p.blocked;
+    const canClear = usage > 0;
+    const canRevoke = p.installed && p.authorized && !p.tampered && !p.blocked;
+    const canUninstall = p.installed;
+    const canApply = p.installed && p.authorized && !p.tampered && !p.blocked && p.pluginId !== 'review-console';
+    const primary = [];
+    if (canOpen) primary.push(btn('打开插件', 'small primary', `data-local-detail-open="${esc(p.id + '/' + p.pages[0].id)}"`));
+    if (canEnable) primary.push(btn('启用', 'small primary', 'data-local-detail-action="enable"'));
+    if (canApply) primary.push(btn('申请上架', 'small', 'data-local-detail-apply="1"'));
+    const secondary = [];
+    if (canDisable) secondary.push(btn('停用', 'small ghost', 'data-local-detail-action="disable"'));
+    if (canReimport) secondary.push(btn('重新导入', 'small ghost', 'data-local-detail-action="reimport"'));
+    if (canClear) secondary.push(btn('清除数据', 'small ghost', 'data-local-detail-action="clear"'));
+    if (canRevoke) secondary.push(btn('撤销授权', 'small ghost', 'data-local-detail-action="revoke"'));
+    if (canUninstall) secondary.push(btn('卸载', 'small ghost', 'data-local-detail-action="uninstall"'));
+    const primaryRows = primary.join('') || (secondary.length ? '' : '<span class="local-action-empty">当前没有可执行的启用操作</span>');
+    openDialog({
+      title: `${p.name} · 插件管理`, desc: `本地 · 未经商店审核 · v${p.version} · ${status.label}`, hideFooter: true,
+      body: `<div class="local-detail">
+        ${status.hint ? `<div class="dialog-notice local-status-notice">${esc(status.hint)}</div>` : ''}
+        <div class="local-detail-stats">
+          <div><span>当前状态</span><strong>${esc(status.label)}</strong></div>
+          <div><span>本机数据</span><strong>${(usage / 1048576).toFixed(2)} / 5 MiB</strong></div>
+          <div><span>页面数量</span><strong>${p.pages?.length || 0}</strong></div>
+        </div>
+        <dl class="local-detail-meta">
+          <div><dt>来源</dt><dd>${esc(p.localSource || '本地文件')}</dd></div>
+          <div><dt>插件 ID</dt><dd>${esc(p.pluginId || p.id)}</dd></div>
+        </dl>
+        <h4>已确认权限</h4>
+        <ul class="local-permission-list">${permissionRows || '<li>无额外权限</li>'}</ul>
+        ${primaryRows ? `<h4>常用操作</h4><div class="local-action-group">${primaryRows}</div>` : ''}
+        ${secondary.length ? `<details class="local-more-actions"><summary>更多操作（${secondary.length}）</summary><div class="local-action-group local-action-secondary">${secondary.join('')}</div></details>` : ''}
+        ${(audit || logs) ? `<details class="local-audit"><summary>运行记录与审计</summary>${audit ? `<h4>调用审计</h4>${audit}` : ''}${logs ? `<h4>插件日志</h4>${logs}` : ''}</details>` : ''}
+      </div>`,
+    });
+    bindLocalDialog(async (event) => {
+      const applyButton = event.target.closest('[data-local-detail-apply]');
+      if (applyButton) {
+        event.preventDefault();
+        const source = { kind: 'local', instance: p.id, label: `本地插件 · ${p.name} v${p.version}` };
+        closeDialog();
+        await openSubmissionFlow({ source });
+        return;
+      }
+      const openButton = event.target.closest('[data-local-detail-open]');
+      if (openButton) {
+        event.preventDefault();
+        const [id, pageId] = openButton.dataset.localDetailOpen.split('/');
+        closeDialog();
+        await window.communityShell.open(id, { pageId });
+        return;
+      }
+      const actionButton = event.target.closest('[data-local-detail-action]');
+      if (!actionButton) return;
+      event.preventDefault();
+      if (actionButton.disabled) return;
+      const action = actionButton.dataset.localDetailAction;
+      if (action === 'reimport') { closeDialog(); openLocalImportChooser({ reimportOf: p.id }); return; }
+      if (action === 'uninstall') {
+        const clear = await confirmLocalUninstall(p);
+        if (clear === null) return;
+        await runLocalDetailAction(p, 'uninstall', false, clear);
+        return;
+      }
+      if (action === 'clear') {
+        if (!(await window.workbenchLiveData.confirmCommunityClear(p.name))) return;
+        await runLocalDetailAction(p, 'clear');
+        return;
+      }
+      await runLocalDetailAction(p, action);
+    });
+  }
+
+  async function copyLocalGuide() {
+    try {
+      const guide = await localGuide();
+      await copyLocalText(guide.guide, '开发说明已复制，可粘贴给支持生成文件的 AI 工具');
+    } catch (error) { toast(error.message || '开发说明读取失败', true); }
+  }
+
+  async function openLocalGuide() {
+    let guide;
+    try { guide = await localGuide(); }
+    catch (error) { toast(error.message || '开发说明读取失败', true); return; }
+    const state = { step: 1, idea: guide.exampleIdea, installed: false, plugin: null };
+    const render = () => {
+      const total = 5;
+      const steps = {
+        1: `<h4>第 1 步 · 写下想法</h4><p>用一句话写下你想让插件做什么。之后可以改成你自己的需求，也可以直接用示例体验完整流程。</p>
+          <label class="form-field full"><span>你的想法</span><textarea class="control" data-local-guide-idea rows="4">${esc(state.idea)}</textarea></label>
+          <div class="app-actions"><span class="spacer"></span><button class="btn small ghost" data-local-guide-skip>跳过</button><button class="btn small primary" data-local-guide-next>下一步：复制给 AI</button></div>`,
+        2: `<h4>第 2 步 · 复制给 AI</h4><p>下面是一整段可以直接发给外部 AI 的请求（包含你的想法和完整开发说明）。点击复制后，粘贴给能生成文件的 AI 工具。</p>
+          <textarea class="control local-guide-preview" data-local-guide-preview readonly rows="10">${esc(state.idea.trim() + '\n\n' + guide.guide)}</textarea>
+          <p>本说明只在点击“复制”时写入本机剪贴板，不会自动上传你的想法或工作台数据。</p>
+          <div class="app-actions"><button class="btn small ghost" data-local-guide-prev>上一步</button><button class="btn small primary" data-local-guide-copy>复制给 AI</button><button class="btn small" data-local-guide-next>下一步：拿回文件</button><button class="btn small ghost" data-local-guide-skip>跳过</button></div>`,
+        3: `<h4>第 3 步 · 拿回成品文件</h4><p>请让 AI 交付一个<strong>文件夹</strong>，或一个可以直接下载的 <strong>ZIP</strong>；文件夹或 ZIP 的顶层应直接包含 manifest.json。</p>
+          <p>如果它只给了代码或片段，点击下面的按钮，把补充要求发给它。</p>
+          <div class="app-actions"><button class="btn small ghost" data-local-guide-supplement-toggle>只有代码怎么办</button></div>
+          <div data-local-guide-supplement hidden><textarea class="control local-guide-preview" readonly rows="4">${esc(guide.supplement)}</textarea><div class="app-actions"><button class="btn small primary" data-local-guide-copy-supplement>复制这段要求</button></div></div>
+          <div class="app-actions"><button class="btn small ghost" data-local-guide-prev>上一步</button><span class="spacer"></span><button class="btn small ghost" data-local-guide-skip>跳过</button><button class="btn small primary" data-local-guide-next>下一步：导入并试用</button></div>`,
+        4: `<h4>第 4 步 · 导入并试用</h4><p>拿到文件夹或 ZIP 后，在下面导入。检查通过后核对权限并点“确认并启用”。</p>
+          <div class="app-actions"><button class="btn small primary" data-local-guide-import>选择文件夹或 ZIP</button><button class="btn small" data-local-guide-sample>没有现成文件？导入内置示例试试</button></div>
+          <p>如果检查未通过，会显示位置和原因，并提供“复制修复说明”——把它发给 AI 修改后重新导出完整包即可。</p>
+          ${state.installed ? '<div class="dialog-notice">已启用，可以打开试用了。</div>' : ''}
+          <div class="app-actions"><button class="btn small ghost" data-local-guide-prev>上一步</button><span class="spacer"></span><button class="btn small ghost" data-local-guide-skip>跳过</button></div>`,
+        5: `<h4>第 5 步 · 你可以自己决定是否分享</h4><p>自用已经足够：现在就可以在左侧导航使用刚导入的插件。</p>
+          <p>以后想分享，可点「申请上架」核对公开内容；当前先写入本机模拟收件，不会联网或上传任何内容。</p>
+          <div class="dialog-notice">读书计数器自检：点两次“加一本”，再点一次“撤销上一次”，应显示 1 本；关闭页面重新打开，仍应显示 1 本。</div>
+          <div class="app-actions"><button class="btn small ghost" data-local-guide-prev>上一步</button><span class="spacer"></span><button class="btn small" data-local-guide-apply ${state.plugin ? '' : 'disabled'}>申请上架</button><button class="btn small primary" data-local-guide-done>开始使用</button></div>`,
+      };
+      openDialog({ title: '第一次做插件', desc: `第 ${state.step} / ${total} 步 · 不需要懂编程，按步骤让外部 AI 做出成品，再导入本机试用`, hideFooter: true,
+        body: `<div class="local-guide">${steps[state.step]}</div>` });
+      bindLocalDialog(onGuideClick);
+    };
+    const advance = (step) => { state.step = step; render(); };
+    const afterInstall = (plugin) => { state.installed = true; state.plugin = plugin || state.plugin; state.step = 5; render(); };
+    const backToGuide = () => render();
+    const onGuideClick = (event) => {
+      const target = event.target;
+      if (target.closest('[data-local-guide-skip]') || target.closest('[data-local-guide-done]')) { event.preventDefault(); closeDialog(); return; }
+      if (target.closest('[data-local-guide-prev]')) { event.preventDefault(); advance(Math.max(1, state.step - 1)); return; }
+      if (target.closest('[data-local-guide-next]')) {
+        event.preventDefault();
+        if (state.step === 1) state.idea = ($('[data-local-guide-idea]')?.value || '').trim() || guide.exampleIdea;
+        advance(Math.min(4, state.step + 1));
+        return;
+      }
+      if (target.closest('[data-local-guide-copy]')) { event.preventDefault(); void copyLocalText(state.idea.trim() + '\n\n' + guide.guide, '已复制，可粘贴给 AI'); return; }
+      if (target.closest('[data-local-guide-supplement-toggle]')) { event.preventDefault(); const box = $('[data-local-guide-supplement]'); if (box) box.hidden = !box.hidden; return; }
+      if (target.closest('[data-local-guide-copy-supplement]')) { event.preventDefault(); void copyLocalText(guide.supplement, '补充要求已复制'); return; }
+      if (target.closest('[data-local-guide-import]')) { event.preventDefault(); openLocalImportChooser({ onInstalled: afterInstall, onCancel: backToGuide }); return; }
+      if (target.closest('[data-local-guide-sample]')) { event.preventDefault(); void runLocalInspect('sample', { onInstalled: afterInstall, onCancel: backToGuide }); return; }
+      if (target.closest('[data-local-guide-apply]')) {
+        event.preventDefault();
+        const plugin = state.plugin;
+        if (!plugin) { toast('请先导入并启用一个本地插件', true); return; }
+        closeDialog();
+        void openSubmissionFlow({ source: { kind: 'local', instance: plugin.id, label: `本地插件 · ${plugin.name} v${plugin.version}` } });
+        return;
+      }
+    };
+    render();
+  }
+
+  /* ------------------------------ 投稿与本地审核 ------------------------------ */
+
+  const SUBMISSION_STATUS_META = {
+    checking: ['检查中', 'blue'],
+    pending_review: ['待审核', 'amber'],
+    needs_changes: ['需修改', 'amber'],
+    reviewing: ['审核中', 'blue'],
+    rejected: ['已拒绝', 'red'],
+    approved_pending_release: ['已通过，待发布', 'green'],
+    withdrawn: ['已撤回', ''],
+    published: ['已上架', 'green'],
+  };
+  let prGuidePromise = null;
+  let submissionInputHandler = null;
+  let submissionChangeHandler = null;
+  let submissionInputDialog = null;
+
+  function submissionRequest(message) {
+    return window.communityShell.request(message);
+  }
+  function prGuideData() {
+    prGuidePromise ||= bridge.prGuide().catch((error) => { prGuidePromise = null; throw error; });
+    return prGuidePromise;
+  }
+  function submissionStatusTag(status, label) {
+    const [text, tone] = SUBMISSION_STATUS_META[status] || [label || status, ''];
+    return tag(esc(label || text), tone);
+  }
+  function clearSubmissionInputBinding() {
+    if (submissionInputDialog) {
+      if (submissionInputHandler) submissionInputDialog.removeEventListener('input', submissionInputHandler);
+      if (submissionChangeHandler) submissionInputDialog.removeEventListener('change', submissionChangeHandler);
+    }
+    submissionInputDialog = null;
+    submissionInputHandler = null;
+    submissionChangeHandler = null;
+  }
+  function bindSubmissionInputs(handler) {
+    const dialog = $('#prototype-dialog');
+    if (!dialog) return;
+    clearSubmissionInputBinding();
+    submissionInputDialog = dialog;
+    submissionInputHandler = (event) => handler(event, 'input');
+    submissionChangeHandler = (event) => handler(event, 'change');
+    dialog.addEventListener('input', submissionInputHandler);
+    dialog.addEventListener('change', submissionChangeHandler);
+  }
+
+  function submissionSourceCandidates() {
+    return (window.communityShell?.list() || []).filter((p) => p.local && p.installed && p.authorized
+      && !p.blocked && !p.tampered && p.pluginId !== 'review-console');
+  }
+  function submissionWizardDraft(wiz) {
+    const source = wiz.source || {};
+    return {
+      pluginId: wiz.candidate?.pluginId || wiz.submission?.pluginId || '',
+      name: wiz.candidate?.name || wiz.submission?.name || '',
+      version: wiz.candidate?.version || wiz.submission?.version || '',
+      releaseNotes: wiz.form.releaseNotes || '',
+      publicNote: wiz.form.publicNote || '',
+      privateNotes: wiz.form.privateNotes || '',
+      channel: wiz.channel,
+      packageSource: wiz.source ? { kind: source.kind || 'local', instance: source.instance || '', path: source.path || '', label: source.label || '' } : null,
+    };
+  }
+  async function saveSubmissionWizardDraft(wiz, { silent = false } = {}) {
+    const draft = submissionWizardDraft(wiz);
+    if (!draft.pluginId && !draft.releaseNotes && !draft.publicNote && !draft.privateNotes && !draft.packageSource) return null;
+    try {
+      const saved = await submissionRequest({ type: 'submissionDraftSave', ...(wiz.draftId ? { id: wiz.draftId } : {}), draft });
+      wiz.draftId = saved.id;
+      if (!silent) toast('草稿已保存在本机，不会上传');
+      return saved;
+    } catch (error) {
+      if (!silent) toast(error.message || '保存草稿失败', true);
+      return null;
+    }
+  }
+  function scheduleSubmissionDraft(wiz) {
+    clearTimeout(wiz.saveTimer);
+    wiz.saveTimer = setTimeout(() => { void saveSubmissionWizardDraft(wiz, { silent: true }); }, 500);
+  }
+
+  function submissionSummaryMarkup(candidate) {
+    return `<div class="submission-summary">
+      <div class="submission-summary-head"><strong>${esc(candidate.name)}</strong><span class="filter-count">v${esc(candidate.version)}</span></div>
+      <dl class="local-detail-meta">
+        <div><dt>插件 ID</dt><dd>${esc(candidate.pluginId)}</dd></div>
+        <div><dt>公开署名</dt><dd>${esc(candidate.author)}</dd></div>
+        <div><dt>摘要</dt><dd>${esc(candidate.description)}</dd></div>
+        <div><dt>来源</dt><dd>${esc(candidate.sourceLabel || '已检查的投稿包')}</dd></div>
+        <div><dt>包摘要</dt><dd>${candidate.fileCount} 个文件 · ${(candidate.totalBytes / 1024).toFixed(1)} KiB · sha256 ${esc(candidate.sha256.slice(0, 16))}…</dd></div>
+      </dl>
+      <h4>公开权限与用途</h4>
+      <ul class="local-permission-list">
+        ${(candidate.permissionRows || []).map((row) => `<li><strong>${esc(row.name)}</strong>：${esc(row.purpose || '未说明')}</li>`).join('')
+          || '<li>无额外权限</li>'}
+        ${(candidate.grantRows || []).map((row) => `<li><strong>${esc(row.name)}</strong>：${esc(row.purpose || '未说明')}</li>`).join('')}
+        ${(candidate.exportRows || []).map((row) => `<li><strong>只读导出 ${esc(row.name)}</strong>：${esc(row.description || '')}（字段：${esc((row.fields || []).join('、'))}）</li>`).join('')}
+      </ul>
+      <details><summary>自动检查（${(candidate.checks || []).length} 项）与文件清单</summary>
+        <ul class="submission-check-list">${(candidate.checks || []).map((row) => `<li>${esc(row.label)}：${row.status === 'pass' ? '通过' : '未通过'} · ${esc(row.note || '')}</li>`).join('')}</ul>
+        <ul class="submission-file-list">${(candidate.files || []).slice(0, 80).map((file) => `<li>${esc(file.path)} · ${file.size} 字节</li>`).join('')}${(candidate.files || []).length > 80 ? '<li>其余文件已收进投稿包</li>' : ''}</ul>
+      </details>
+      <details><summary>README 摘要（公开）</summary><pre class="submission-pre">${esc(candidate.readmeExcerpt || '')}</pre></details>
+    </div>`;
+  }
+
+  async function openSubmissionFlow({ channel = 'page', source = null, submission = null, draft = null } = {}) {
+    const wiz = {
+      mode: submission ? 'revise' : 'submit',
+      channel: draft?.channel === 'pr' ? 'pr' : channel === 'pr' ? 'pr' : 'page',
+      submission,
+      draftId: draft?.id || null,
+      step: 1,
+      source: source || null,
+      candidate: null,
+      problems: null,
+      fixText: '',
+      error: '',
+      busy: false,
+      email: '',
+      code: '',
+      devCode: '',
+      auth: null,
+      guide: null,
+      requestKey: crypto.randomUUID(),
+      form: {
+        releaseNotes: draft?.releaseNotes || '',
+        publicNote: draft?.publicNote || '',
+        privateNotes: draft?.privateNotes || '',
+      },
+      saveTimer: null,
+    };
+    if (draft?.packageSource?.kind === 'local' && draft.packageSource.instance && !wiz.source) {
+      wiz.source = { kind: 'local', instance: draft.packageSource.instance, label: draft.packageSource.label || '草稿来源' };
+    }
+    if (wiz.channel === 'pr') {
+      try { wiz.guide = await prGuideData(); }
+      catch (error) { wiz.error = error.message || 'PR 指南读取失败'; }
+    }
+    try {
+      const session = await submissionRequest({ type: 'submissionAuthSession' });
+      wiz.auth = session?.publisherId ? session : null;
+    } catch { wiz.auth = null; }
+
+    const totalSteps = () => (wiz.channel === 'pr' ? 3 : 4);
+    const stepTitle = () => {
+      if (wiz.step === 1) return wiz.mode === 'revise' ? '选择修改后的包' : '选择要分享的插件';
+      if (wiz.step === 2) return '核对公开内容与私密材料';
+      if (wiz.channel === 'pr') return '写入确认协议';
+      if (wiz.step === 3) return '验证作者身份';
+      return '最终确认提交';
+    };
+
+    const inspectSource = async (nextSource) => {
+      wiz.busy = true; wiz.problems = null; wiz.fixText = ''; wiz.error = ''; wiz.source = nextSource; render();
+      try {
+        const result = await submissionRequest({
+          type: 'submissionInspect', kind: nextSource.kind,
+          ...(nextSource.kind === 'local' ? { instance: nextSource.instance } : {}),
+        });
+        wiz.busy = false;
+        if (result.status === 'cancelled') { wiz.source = null; render(); return; }
+        if (result.status === 'problems') {
+          wiz.problems = result.problems; wiz.fixText = result.fixText || ''; wiz.candidate = null; wiz.source = null; render(); return;
+        }
+        wiz.candidate = result.candidate;
+        wiz.source = { kind: nextSource.kind, instance: nextSource.instance || '', path: nextSource.path || '', label: result.candidate.sourceLabel };
+        if (wiz.mode === 'revise' && result.candidate.pluginId !== wiz.submission.pluginId) {
+          wiz.error = `重交包的插件 ID（${result.candidate.pluginId}）与原申请（${wiz.submission.pluginId}）不一致，请重新选择。`;
+          return;
+        }
+        wiz.step = 2;
+        render();
+      } catch (error) {
+        wiz.busy = false; wiz.error = error.message || '检查投稿包失败'; render();
+      }
+    };
+
+    const resetSource = () => {
+      if (wiz.candidate?.token) void submissionRequest({ type: 'submissionCancel', token: wiz.candidate.token }).catch(() => {});
+      wiz.candidate = null; wiz.source = null; wiz.step = 1; wiz.error = ''; wiz.problems = null; render();
+    };
+
+    const render = () => {
+      let body = '';
+      const commonHeader = wiz.mode === 'revise'
+        ? `<div class="dialog-notice">正在修改申请 ${esc(wiz.submission.id)}（${esc(wiz.submission.name)} · 第 ${wiz.submission.revision} 轮）：修订会保留旧意见与审核记录，重新进入待审核。</div>`
+        : '';
+      const errorBlock = wiz.error ? `<div class="dialog-notice">${esc(wiz.error)}</div>` : '';
+      const problemsBlock = wiz.problems ? `<div class="dialog-notice"><strong>插件检查未通过，尚未收件。</strong><ul class="local-problems">${wiz.problems.map((item) => `<li><strong>${esc(item.path)}</strong>：${esc(item.reason)}</li>`).join('')}</ul></div>
+        <div class="app-actions"><button class="btn small ghost" data-sub-action="copy-fix">复制修复说明</button></div>` : '';
+
+      if (wiz.step === 1) {
+        const candidates = submissionSourceCandidates();
+        const draftHint = draft && wiz.draftId && !wiz.source ? `<div class="dialog-notice">已恢复草稿。草稿不保存包副本，请重新选择 ZIP 或文件夹以确认最新内容。</div>` : '';
+        body = `<div class="local-detail submission-dialog">
+          <div class="dialog-notice">${wiz.channel === 'pr'
+            ? 'GitHub PR 入口会先检查包，再按写入确认协议生成<strong>本地待提交文件夹</strong>；不会自动联网或创建 PR。'
+            : '页面投稿当前用<strong>本机模拟收件</strong>：只有点击「提交审核」才写入本机收件目录，不会联网或写 GitHub。'}</div>
+          ${commonHeader}${draftHint}${errorBlock}${problemsBlock}
+          ${wiz.busy ? '<div class="submission-loading">正在检查插件包，不执行来稿代码…</div>' : `
+          <h4>从已导入的本地插件选择</h4>
+          <div class="submission-source-list">${candidates.length ? candidates.map((p) => `
+            <div class="submission-source-row">
+              <div><strong>${esc(p.name)}</strong> <span class="filter-count">v${esc(p.version)}</span>
+                <small>${esc(p.pluginId)} · ${esc(p.localSource || '本地文件')}</small></div>
+              <button class="btn small primary" data-sub-action="pick-source" data-kind="local" data-instance="${esc(p.id)}">选择</button>
+            </div>`).join('') : '<p>还没有已启用的本地插件；也可以直接选择 ZIP 或文件夹，无需先安装。</p>'}</div>
+          <h4>直接选择包</h4>
+          <p>只检查文件，不执行来稿代码；投稿与本地自用状态相互独立。</p>
+          <div class="app-actions">
+            <button class="btn small" data-sub-action="pick-source" data-kind="zip">选择 ZIP 文件</button>
+            <button class="btn small" data-sub-action="pick-source" data-kind="folder">选择文件夹</button>
+          </div>`}
+          <div class="app-actions"><span class="spacer"></span><button class="btn small ghost" data-sub-action="close">取消</button></div>
+        </div>`;
+      } else if (wiz.step === 2) {
+        body = `<div class="local-detail submission-dialog">
+          ${commonHeader}${errorBlock}
+          ${submissionSummaryMarkup(wiz.candidate)}
+          <h4>公开内容</h4>
+          <label class="form-field full"><span>公开更新日志${wiz.mode === 'revise' ? '（建议填写）' : '（更新版本必填）'}</span>
+            <textarea class="control" data-sub-field="releaseNotes" rows="3" placeholder="例如：修复关闭后未记住记录的问题">${esc(wiz.form.releaseNotes)}</textarea></label>
+          <label class="form-field full"><span>公开说明（可选，会出现在条目和 PR 说明中）</span>
+            <textarea class="control" data-sub-field="publicNote" rows="2" placeholder="一句话说明用途或本次变更">${esc(wiz.form.publicNote)}</textarea></label>
+          ${wiz.channel === 'page' ? `<div class="submission-private-box">
+            <h4>私密材料（仅作者与维护者可见）</h4>
+            <p>邮箱在下一步验证；这里填写给审核员看的测试步骤或私密说明。不会进入条目 JSON、公开 PR 或商店索引。</p>
+            <label class="form-field full"><span>测试步骤 / 私密说明</span>
+              <textarea class="control" data-sub-field="privateNotes" rows="3" placeholder="例如：点两次加一本，再点撤销，关闭重开应显示 1">${esc(wiz.form.privateNotes)}</textarea></label>
+          </div>` : '<div class="dialog-notice">GitHub PR 是公开入口：私密测试说明不会被填写或导出，请勿在公开文件中放入个人信息。</div>'}
+          <div class="app-actions">
+            <button class="btn small ghost" data-sub-action="reselect">重新选择来源</button>
+            <button class="btn small ghost" data-sub-action="save-draft">存为草稿</button>
+            <span class="spacer"></span>
+            <button class="btn small primary" data-sub-action="next">${wiz.channel === 'pr' ? '下一步：写入确认' : '下一步：验证邮箱'}</button>
+          </div>
+        </div>`;
+      } else if (wiz.channel === 'pr') {
+        const items = wiz.guide?.items || [];
+        body = `<div class="local-detail submission-dialog">
+          ${commonHeader}${errorBlock}
+          ${submissionSummaryMarkup(wiz.candidate)}
+          <h4>GitHub PR 写入确认协议（版本 ${esc(wiz.guide?.version || '')}）</h4>
+          <ol class="submission-protocol">${items.map((item) => `<li><strong>${esc(item.title)}</strong><span>${esc(item.detail)}</span></li>`).join('')}</ol>
+          <div class="dialog-notice">确认后只在本机生成待提交文件夹（ZIP、同名条目 JSON、README、公开投稿说明、确认记录）；不会创建 GitHub PR，也不会伪造写入成功。</div>
+          <label class="local-check"><input type="checkbox" data-pr-confirm><span><strong>我已阅读并同意写入确认协议</strong><small>确认拥有分发授权，公开文件中不含邮箱、验证码、私密说明或密钥。</small></span></label>
+          <div class="app-actions">
+            <button class="btn small ghost" data-sub-action="prev">上一步</button>
+            <button class="btn small ghost" data-sub-action="save-draft">存为草稿</button>
+            <span class="spacer"></span>
+            <button class="btn small primary" data-sub-action="pr-export">确认并生成 PR 投稿包</button>
+          </div>
+        </div>`;
+      } else if (wiz.step === 3) {
+        const verified = !!wiz.auth?.publisherId;
+        body = `<div class="local-detail submission-dialog">
+          ${commonHeader}${errorBlock}
+          ${verified ? `<div class="dialog-notice"><strong>已通过本地模拟邮箱验证</strong><br>${esc(wiz.auth.emailMasked)} · 发布者 ID ${esc(wiz.auth.publisherId)}</div>
+            <div class="app-actions"><button class="btn small ghost" data-sub-action="auth-logout">更换邮箱</button></div>` : `
+          <div class="dialog-notice">首次投稿需要验证邮箱，方便以后修改、撤回和绑定发布者。当前为<strong>本地模拟验证</strong>，不会发送真实邮件，验证码只显示在本机界面。</div>
+          <label class="form-field full"><span>邮箱</span><input class="control" type="email" data-sub-email value="${esc(wiz.email)}" placeholder="name@example.com"></label>
+          <div class="app-actions"><button class="btn small" data-sub-action="auth-request">获取本地模拟验证码</button></div>
+          ${wiz.devCode ? `<div class="dialog-notice">本地模拟验证码：<strong>${esc(wiz.devCode)}</strong>（仅本机演示）</div>` : ''}
+          <label class="form-field full"><span>验证码</span><input class="control" inputmode="numeric" data-sub-code value="${esc(wiz.code)}" placeholder="6 位验证码"></label>
+          <div class="app-actions"><button class="btn small primary" data-sub-action="auth-verify">验证并继续</button></div>`}
+          <div class="app-actions">
+            <button class="btn small ghost" data-sub-action="prev">上一步</button>
+            ${verified ? '<span class="spacer"></span><button class="btn small primary" data-sub-action="next">下一步：最终确认</button>' : ''}
+          </div>
+        </div>`;
+      } else {
+        const publicInfo = `<div class="submission-split">
+          <div class="submission-box">
+            <h4>公开内容</h4>
+            <ul class="local-permission-list">
+              <li><strong>插件</strong>：${esc(wiz.candidate.name)} v${esc(wiz.candidate.version)}（${esc(wiz.candidate.pluginId)}）</li>
+              <li><strong>署名</strong>：${esc(wiz.candidate.author)}</li>
+              <li><strong>摘要</strong>：${esc(wiz.candidate.description)}</li>
+              <li><strong>权限</strong>：${esc((wiz.candidate.permissions || []).join('、') || '无')}</li>
+              <li><strong>更新日志</strong>：${esc(wiz.form.releaseNotes || '（未填写）')}</li>
+              <li><strong>公开说明</strong>：${esc(wiz.form.publicNote || '（未填写）')}</li>
+              <li><strong>自动检查</strong>：${(wiz.candidate.checks || []).length} 项通过</li>
+            </ul>
+          </div>
+          <div class="submission-box submission-private-box">
+            <h4>私密材料（不会进入公开部分）</h4>
+            <ul class="local-permission-list">
+              <li><strong>验证邮箱</strong>：${esc(wiz.auth?.emailMasked || '—')}（本地模拟验证）</li>
+              <li><strong>发布者 ID</strong>：${esc(wiz.auth?.publisherId || '—')}</li>
+              <li><strong>私密测试说明</strong>：${esc(wiz.form.privateNotes || '（未填写）')}</li>
+            </ul>
+          </div>
+        </div>`;
+        body = `<div class="local-detail submission-dialog">
+          ${commonHeader}${errorBlock}
+          ${publicInfo}
+          <div class="dialog-notice">点击「${wiz.mode === 'revise' ? '提交修订' : '提交审核'}」后只写入本机模拟收件目录；不会联网、不会写 GitHub、也不会伪造已上架。</div>
+          <label class="local-check"><input type="checkbox" data-sub-check-public><span><strong>我已核对公开内容</strong><small>确认公开部分不含邮箱、验证码、私密说明、个人数据或本地路径。</small></span></label>
+          <div class="app-actions">
+            <button class="btn small ghost" data-sub-action="prev">上一步</button>
+            <button class="btn small ghost" data-sub-action="save-draft">存为草稿</button>
+            <span class="spacer"></span>
+            <button class="btn small primary" data-sub-action="submit" ${wiz.busy ? 'disabled' : ''}>${wiz.busy ? '正在提交…' : (wiz.mode === 'revise' ? '提交修订' : '提交审核')}</button>
+          </div>
+        </div>`;
+      }
+      openDialog({
+        title: wiz.channel === 'pr' ? (wiz.mode === 'revise' ? 'PR 重交 · ' : 'GitHub PR 投稿 · ') + stepTitle() : `${wiz.mode === 'revise' ? '按意见修改' : '申请上架'} · ${stepTitle()}`,
+        desc: `第 ${wiz.step} / ${totalSteps()} 步 · 本地模拟收件，不联网、不伪造写入`,
+        hideFooter: true, body,
+      });
+      bindLocalDialog(handleClick);
+      bindSubmissionInputs((event, type) => {
+        const fieldName = event.target?.dataset?.subField;
+        if (fieldName && fieldName in wiz.form) {
+          wiz.form[fieldName] = event.target.value;
+          scheduleSubmissionDraft(wiz);
+        }
+        if (type === 'input' && event.target?.matches?.('[data-sub-email]')) wiz.email = event.target.value;
+        if (type === 'input' && event.target?.matches?.('[data-sub-code]')) wiz.code = event.target.value;
+      });
+    };
+
+    const handleClick = async (event) => {
+      const actionEl = event.target.closest('[data-sub-action]');
+      if (!actionEl) return;
+      event.preventDefault();
+      const action = actionEl.dataset.subAction;
+      if (action === 'close') {
+        void saveSubmissionWizardDraft(wiz, { silent: true });
+        clearSubmissionInputBinding();
+        closeDialog();
+        return;
+      }
+      if (action === 'copy-fix') { void copyLocalText(wiz.fixText, '修复说明已复制，可发给 AI 修改'); return; }
+      if (action === 'save-draft') { await saveSubmissionWizardDraft(wiz); return; }
+      if (action === 'pick-source') {
+        const kind = actionEl.dataset.kind;
+        if (kind === 'local') await inspectSource({ kind: 'local', instance: actionEl.dataset.instance });
+        else await inspectSource({ kind });
+        return;
+      }
+      if (action === 'reselect') {
+        if (wiz.candidate?.token) void submissionRequest({ type: 'submissionCancel', token: wiz.candidate.token }).catch(() => {});
+        wiz.candidate = null; wiz.source = null; wiz.step = 1; wiz.error = ''; wiz.problems = null; render(); return;
+      }
+      if (action === 'prev') { wiz.step = Math.max(1, wiz.step - 1); render(); return; }
+      if (action === 'next') {
+        if (wiz.step === 2) {
+          const isUpdate = wiz.mode === 'revise' || !!wiz.candidate?.updateHint;
+          if (wiz.channel === 'page' && !wiz.form.releaseNotes.trim() && wiz.mode === 'revise') {
+            await saveSubmissionWizardDraft(wiz);
+          }
+          if (wiz.channel === 'pr') { wiz.step = 3; render(); return; }
+          if (!wiz.auth?.publisherId) { wiz.step = 3; render(); return; }
+          wiz.step = 4; render(); return;
+        }
+        if (wiz.step === 3) { wiz.step = 4; render(); return; }
+        return;
+      }
+      if (action === 'auth-request') {
+        wiz.email = ($('[data-sub-email]')?.value || wiz.email || '').trim();
+        if (!wiz.email) { toast('请先填写邮箱', true); return; }
+        actionEl.disabled = true;
+        try {
+          const result = await submissionRequest({ type: 'submissionAuthRequest', email: wiz.email });
+          wiz.devCode = result.code || '';
+          toast('已生成本地模拟验证码');
+          render();
+        } catch (error) { actionEl.disabled = false; wiz.error = error.message; render(); }
+        return;
+      }
+      if (action === 'auth-verify') {
+        wiz.email = ($('[data-sub-email]')?.value || wiz.email || '').trim();
+        wiz.code = ($('[data-sub-code]')?.value || wiz.code || '').trim();
+        actionEl.disabled = true;
+        try {
+          const session = await submissionRequest({ type: 'submissionAuthVerify', email: wiz.email, code: wiz.code });
+          wiz.auth = session; wiz.devCode = ''; wiz.code = ''; wiz.error = '';
+          toast('邮箱已验证');
+          wiz.step = wiz.channel === 'pr' ? 3 : 4;
+          render();
+        } catch (error) { actionEl.disabled = false; wiz.error = error.message; render(); }
+        return;
+      }
+      if (action === 'auth-logout') {
+        try {
+          await submissionRequest({ type: 'submissionAuthLogout' });
+          wiz.auth = null; wiz.devCode = ''; wiz.code = ''; render();
+        } catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === 'submit') {
+        const checked = $('[data-sub-check-public]')?.checked === true;
+        if (!checked) { toast('请先勾选确认公开内容已核对', true); return; }
+        if (wiz.busy) return;
+        wiz.busy = true; wiz.error = ''; render();
+        try {
+          const payload = {
+            token: wiz.candidate.token, requestKey: wiz.requestKey,
+            releaseNotes: wiz.form.releaseNotes, publicNote: wiz.form.publicNote,
+            privateNotes: wiz.form.privateNotes,
+          };
+          const result = wiz.mode === 'revise'
+            ? await submissionRequest({ type: 'submissionRevise', id: wiz.submission.id, ...payload })
+            : await submissionRequest({ type: 'submissionSubmit', ...payload });
+          if (wiz.draftId) await submissionRequest({ type: 'submissionDraftDelete', id: wiz.draftId }).catch(() => {});
+          wiz.busy = false;
+          clearSubmissionInputBinding();
+          showSubmissionReceipt(result.submission, wiz.mode);
+        } catch (error) {
+          wiz.busy = false; wiz.error = error.message || '提交失败'; render();
+        }
+        return;
+      }
+      if (action === 'pr-export') {
+        if ($('[data-pr-confirm]')?.checked !== true) { toast('请先勾选同意写入确认协议', true); return; }
+        if (wiz.busy) return;
+        wiz.busy = true; wiz.error = ''; render();
+        try {
+          const result = await submissionRequest({
+            type: 'submissionPrExport', token: wiz.candidate.token,
+            releaseNotes: wiz.form.releaseNotes, publicNote: wiz.form.publicNote,
+          });
+          if (wiz.draftId) await submissionRequest({ type: 'submissionDraftDelete', id: wiz.draftId }).catch(() => {});
+          wiz.busy = false;
+          clearSubmissionInputBinding();
+          showPrExportResult(result);
+        } catch (error) { wiz.busy = false; wiz.error = error.message || '生成 PR 投稿包失败'; render(); }
+      }
+    };
+
+    render();
+    if (wiz.source?.kind === 'local' && !wiz.candidate && !wiz.busy) { await inspectSource(wiz.source); }
+    else if (draft?.packageSource?.kind && draft.packageSource.kind !== 'local' && !wiz.source) { /* 等待重新选择文件 */ }
+  }
+
+  function showSubmissionReceipt(submission, mode) {
+    openDialog({
+      title: mode === 'revise' ? '修订已收件' : '投稿已收件',
+      desc: `${submission.id} · ${submission.statusText} · 第 ${submission.revision} 轮`,
+      hideFooter: true,
+      body: `<div class="local-detail submission-dialog">
+        <div class="dialog-notice">已写入<strong>本机模拟收件目录</strong>。审核插件关闭时也会保留申请；当前已验证可重启恢复，不会联网、写 GitHub 或伪造上架。</div>
+        <div class="local-detail-stats">
+          <div><span>申请编号</span><strong>${esc(submission.id)}</strong></div>
+          <div><span>当前状态</span><strong>${esc(submission.statusText)}</strong></div>
+          <div><span>当前修订</span><strong>第 ${submission.revision} 轮</strong></div>
+        </div>
+        <p>公开内容与私密材料已分文件保存；可在「我的投稿」查看处理结果、修改重交或撤回。</p>
+        <div class="app-actions"><span class="spacer"></span>
+          <button class="btn small ghost" data-receipt-action="close">关闭</button>
+          <button class="btn small primary" data-receipt-action="mine">查看我的投稿</button>
+        </div>
+      </div>`,
+    });
+    bindLocalDialog((event) => {
+      const action = event.target.closest('[data-receipt-action]');
+      if (!action) return;
+      event.preventDefault();
+      if (action.dataset.receiptAction === 'mine') { closeDialog(); void openMySubmissionsDialog({ reviewOpen: false }); }
+      else closeDialog();
+    });
+  }
+
+  function showPrExportResult(result) {
+    openDialog({
+      title: 'PR 投稿包已生成',
+      desc: `${result.exportId} · 仅写入本机，不会创建 GitHub PR`,
+      hideFooter: true,
+      body: `<div class="local-detail submission-dialog">
+        <div class="dialog-notice">未配置真实仓库写入凭据，因此只生成待提交文件夹。请自行核对文件后，在 GitHub 提交 PR；客户端没有写入远端，也不会报告“PR 已创建”。</div>
+        <dl class="local-detail-meta">
+          <div><dt>本机目录</dt><dd>${esc(result.directory)}</dd></div>
+          <div><dt>确认协议</dt><dd>${esc(result.confirmation.protocolVersion)} · ${esc(result.confirmation.files.length)} 个文件</dd></div>
+        </dl>
+        <h4>文件清单</h4>
+        <ul class="local-permission-list">${result.files.map((file) => `<li>${esc(file)}</li>`).join('')}</ul>
+        <p>${esc(result.note || '')}</p>
+        <div class="app-actions">
+          <button class="btn small ghost" data-pr-result-copy>复制本机目录</button>
+          <span class="spacer"></span><button class="btn small primary" data-pr-result-close>关闭</button>
+        </div>
+      </div>`,
+    });
+    bindLocalDialog((event) => {
+      if (event.target.closest('[data-pr-result-copy]')) { event.preventDefault(); void copyLocalText(result.directory, 'PR 投稿包目录已复制'); return; }
+      if (event.target.closest('[data-pr-result-close]')) { event.preventDefault(); closeDialog(); }
+    });
+  }
+
+  async function openPrGuideDialog() {
+    let guide;
+    try { guide = await prGuideData(); }
+    catch (error) { toast(error.message || 'PR 指南读取失败', true); return; }
+    const items = guide.items || [];
+    openDialog({
+      title: '开发者 PR 指南',
+      desc: `公开投稿入口 · 写入确认协议 ${guide.version || ''}`,
+      hideFooter: true,
+      body: `<div class="local-detail submission-dialog">
+        <div class="dialog-notice"><strong>GitHub PR 内容会立即公开。</strong>不要把邮箱、验证码、内部备注、真实用户记录、Token、私钥或本地路径放进 PR。</div>
+        <h4>写入确认协议</h4>
+        <ol class="submission-protocol">${items.map((item) => `<li><strong>${esc(item.title)}</strong><span>${esc(item.detail)}</span></li>`).join('')}</ol>
+        <details><summary>查看完整 Markdown 指南</summary><pre class="submission-pre">${esc(guide.markdown || '')}</pre></details>
+        <p>也可以直接在客户端检查包并生成待提交 PR 文件包；生成过程只写本机，不会声称已创建 PR。</p>
+        <div class="app-actions">
+          <button class="btn small ghost" data-pr-guide-copy>复制完整指南</button>
+          <span class="spacer"></span>
+          <button class="btn small ghost" data-pr-guide-close>关闭</button>
+          <button class="btn small primary" data-pr-guide-export>选择插件包并生成 PR 投稿文件</button>
+        </div>
+      </div>`,
+    });
+    bindLocalDialog((event) => {
+      if (event.target.closest('[data-pr-guide-copy]')) { event.preventDefault(); void copyLocalText(guide.markdown, 'PR 指南已复制'); return; }
+      if (event.target.closest('[data-pr-guide-close]')) { event.preventDefault(); closeDialog(); return; }
+      if (event.target.closest('[data-pr-guide-export]')) { event.preventDefault(); closeDialog(); void openSubmissionFlow({ channel: 'pr' }); }
+    });
+  }
+
+  async function openSubmissionDetailDialog(id) {
+    let submission;
+    try { submission = await submissionRequest({ type: 'submissionDetail', id }); }
+    catch (error) { toast(error.message || '读取投稿详情失败', true); return; }
+    const decisions = submission.decisions || [];
+    const latest = decisions[decisions.length - 1];
+    const feedbackText = decisions.map((row) => `第 ${row.revision} 轮 · ${row.action === 'needs_changes' ? '需修改' : row.action === 'reject' ? '拒绝' : '通过'}${row.publicReason ? '\n' + row.publicReason : ''}`).join('\n\n');
+    openDialog({
+      title: `${submission.name} · 投稿详情`,
+      desc: `${submission.id} · ${submission.statusText} · 第 ${submission.revision} 轮`,
+      hideFooter: true,
+      body: `<div class="local-detail submission-dialog">
+        <div class="local-detail-stats">
+          <div><span>当前状态</span><strong>${esc(submission.statusText)}</strong></div>
+          <div><span>当前修订</span><strong>第 ${submission.revision} 轮</strong></div>
+          <div><span>验证邮箱</span><strong>${esc(submission.private?.emailMasked || '—')}</strong></div>
+        </div>
+        <div class="dialog-notice">${esc(submission.publishNote || '')}</div>
+        ${latest?.publicReason ? `<div class="submission-box"><h4>最近审核意见（公开给作者）</h4><pre class="submission-pre">${esc(latest.publicReason)}</pre></div>` : ''}
+        ${submission.canRevise ? `<div class="dialog-notice">请根据上面的意见修改插件，再重新导入并选择修改后的包提交同一申请；旧意见与审核记录会保留。</div>` : ''}
+        <h4>公开内容摘要</h4>
+        <ul class="local-permission-list">
+          <li><strong>插件</strong>：${esc(submission.name)} v${esc(submission.version)}（${esc(submission.pluginId)}）</li>
+          <li><strong>署名 / 摘要</strong>：${esc(submission.entry?.author || '')} · ${esc(submission.entry?.summary || '')}</li>
+          <li><strong>公开说明</strong>：${esc(submission.publicData?.publicNote || '（未填写）')}</li>
+          <li><strong>更新日志</strong>：${esc(submission.publicData?.releaseNotes || '（未填写）')}</li>
+          <li><strong>权限</strong>：${esc((submission.entry?.permissions || []).join('、') || '无')}</li>
+          <li><strong>私密测试说明</strong>：${esc(submission.private?.privateNotes || '（未填写）')}</li>
+        </ul>
+        <details class="local-audit" ${submission.canRevise ? 'open' : ''}><summary>修订与处理记录</summary>
+          <h4>已提交修订</h4>
+          <ul class="local-permission-list">${(submission.revisions || []).map((row) => `<li>第 ${row.n} 轮 · v${esc(row.version)} · ${timeText(row.at)} · ${esc(row.sha256.slice(0, 12))}… · ${esc(SUBMISSION_STATUS_META[row.status]?.[0] || row.status)}</li>`).join('')}</ul>
+          ${decisions.length ? `<h4>公开审核决定</h4><ul class="local-permission-list">${decisions.map((row) => `<li>第 ${row.revision} 轮 · ${esc(row.action === 'needs_changes' ? '需修改' : row.action === 'reject' ? '拒绝' : '通过')} · ${timeText(row.at)}${row.publicReason ? '<br>' + esc(row.publicReason) : ''}</li>`).join('')}</ul>` : ''}
+          ${(submission.history || []).length ? `<h4>状态记录</h4><ul class="local-permission-list">${submission.history.map((row) => `<li>${timeText(row.at)} · ${esc(SUBMISSION_STATUS_META[row.status]?.[0] || row.status)} · ${esc(row.note || '')}</li>`).join('')}</ul>` : ''}
+        </details>
+        <h4>分享与发布</h4>
+        <p>${submission.shareAvailable && submission.share ? '已上架，可复制分享信息。' : '发布通道尚未接入：审核通过后先停在「已通过，待发布」，当前不会生成商店分享入口。'}</p>
+        <div class="app-actions">
+          <button class="btn small ghost" data-detail-action="back">返回我的投稿</button>
+          ${feedbackText ? '<button class="btn small ghost" data-detail-action="copy-feedback">复制修改意见</button>' : ''}
+          ${submission.canWithdraw ? '<button class="btn small" data-detail-action="withdraw">撤回申请</button>' : ''}
+          <span class="spacer"></span>
+          ${submission.canRevise ? '<button class="btn small primary" data-detail-action="revise">按意见修改重交</button>' : ''}
+        </div>
+      </div>`,
+    });
+    bindLocalDialog(async (event) => {
+      const actionEl = event.target.closest('[data-detail-action]');
+      if (!actionEl) return;
+      event.preventDefault();
+      const action = actionEl.dataset.detailAction;
+      if (action === 'back') { closeDialog(); void openMySubmissionsDialog(); return; }
+      if (action === 'copy-feedback') { void copyLocalText(feedbackText, '修改意见已复制'); return; }
+      if (action === 'revise') {
+        closeDialog();
+        await openSubmissionFlow({ submission, channel: submission.channel || 'page' });
+        return;
+      }
+      if (action === 'withdraw') {
+        const yes = await confirmDialog('撤回后本次申请结束；本地插件、已保存的数据和公开草稿不会受影响。撤回与发布锁定以先成功者为准。', '确认撤回');
+        if (!yes) { void openSubmissionDetailDialog(id); return; }
+        try {
+          const result = await submissionRequest({ type: 'submissionWithdraw', id });
+          toast(`已撤回申请 ${result.id}`);
+          void openMySubmissionsDialog();
+        } catch (error) { toast(error.message || '撤回失败', true); void openSubmissionDetailDialog(id); }
+      }
+    });
+  }
+
+  async function openMySubmissionsDialog({ reviewOpen = false } = {}) {
+    let submissions = []; let drafts = []; let session = { publisherId: null }; let review = { unlocked: false };
+    try {
+      [submissions, drafts, session, review] = await Promise.all([
+        submissionRequest({ type: 'submissionMy' }).catch((error) => {
+          if (error.code === 'UNAUTHENTICATED') return [];
+          throw error;
+        }),
+        submissionRequest({ type: 'submissionDraftList' }),
+        submissionRequest({ type: 'submissionAuthSession' }),
+        submissionRequest({ type: 'submissionReviewStatus' }),
+      ]);
+    } catch (error) { toast(error.message || '读取我的投稿失败', true); return; }
+    const reviewPlugins = (window.communityShell?.list() || []).filter((p) => p.local && p.pluginId === 'review-console');
+    const reviewPlugin = reviewPlugins[0] || null;
+    const mineRows = submissions.length ? submissions.map((item) => `
+      <div class="submission-list-row">
+        <div><strong>${esc(item.name)}</strong> <span class="filter-count">v${esc(item.version)}</span> ${submissionStatusTag(item.status, item.statusText)}
+          <small>${esc(item.id)} · 第 ${item.revision} 轮 · ${timeText(item.updatedAt)}${item.latestDecision?.publicReason ? ' · ' + esc(item.latestDecision.publicReason.slice(0, 56)) : ''}</small></div>
+        <button class="btn small" data-mine-action="detail" data-id="${esc(item.id)}">查看</button>
+      </div>`).join('') : `<div class="settings-empty">${emptyState('还没有投稿。可在「提交插件」或本地插件详情里申请上架。')}</div>`;
+    const draftRows = drafts.length ? `<h4>本机草稿（未投稿）</h4>${drafts.map((draft) => `
+      <div class="submission-list-row">
+        <div><strong>${esc(draft.name || draft.pluginId || '未命名草稿')}</strong>${draft.version ? ` <span class="filter-count">v${esc(draft.version)}</span>` : ''}
+          <small>草稿 · ${draft.channel === 'pr' ? 'GitHub PR' : '页面投稿'} · ${timeText(draft.updatedAt)} · 只保存在本机</small></div>
+        <div class="app-actions">
+          <button class="btn small primary" data-mine-action="draft" data-id="${esc(draft.id)}">继续编辑</button>
+          <button class="btn small ghost" data-mine-action="draft-delete" data-id="${esc(draft.id)}">删除</button>
+        </div>
+      </div>`).join('')}` : '';
+    const accountRow = session.publisherId
+      ? `<span class="settings-path">${esc(session.emailMasked)} · ${esc(session.publisherId)}</span><button class="btn small ghost" data-mine-action="logout">退出模拟身份</button>`
+      : `<span class="settings-path">尚未验证邮箱（提交时模拟验证）</span>`;
+    const reviewBody = review.unlocked
+      ? `<div class="dialog-notice">本地审核模式已开启（仅本机模拟，不连接 GitHub）。只有带审核标记的本地审核插件可以调用审核接口；退出或重启后自动失效。</div>
+        ${reviewPlugin ? `<p>审核插件：${esc(reviewPlugin.name)} v${esc(reviewPlugin.version)} · ${reviewPlugin.enabled ? '已启用' : reviewPlugin.installed ? '已停用' : '未安装'}</p>
+          <div class="app-actions"><button class="btn small primary" data-mine-action="open-review" data-id="${esc(reviewPlugin.id)}">${reviewPlugin.enabled ? '打开插件审核台' : '启用并打开插件审核台'}</button></div>`
+        : `<p>尚未导入审核插件。可以先导入一个小型本地审核插件示例，再打开审核台。</p>
+          <div class="app-actions"><button class="btn small primary" data-mine-action="import-review">导入小型审核插件</button></div>`}
+        <div class="app-actions"><button class="btn small ghost" data-mine-action="review-lock">退出本地审核模式</button></div>`
+      : `<p>仅供维护者本地模拟审核使用，不连接 GitHub 或正式审核仓库。演示口令：<code>${esc(review.demoCode || '246810')}</code></p>
+        <label class="form-field"><span>维护者口令</span><input class="control" data-review-code inputmode="numeric" placeholder="输入演示口令"></label>
+        <div class="app-actions"><button class="btn small" data-mine-action="review-unlock">开启本地审核模式</button></div>`;
+    openDialog({
+      title: '我的投稿',
+      desc: '本机模拟投稿记录与草稿 · 公开内容与私密材料分开保存',
+      hideFooter: true,
+      body: `<div class="local-detail submission-dialog">
+        <div class="submission-mine-head"><div>${accountRow}</div><button class="btn small primary" data-mine-action="submit">提交插件</button></div>
+        ${draftRows}
+        <h4>已提交申请</h4>
+        <div class="submission-list">${mineRows}</div>
+        <details class="local-audit submission-review-panel" ${reviewOpen || review.unlocked ? 'open' : ''}>
+          <summary>本地审核模式（维护者 · 不联网）</summary>
+          <div class="submission-review-body">${reviewBody}</div>
+        </details>
+        <div class="app-actions"><span class="spacer"></span><button class="btn small ghost" data-mine-action="close">关闭</button></div>
+      </div>`,
+    });
+    bindLocalDialog(async (event) => {
+      const actionEl = event.target.closest('[data-mine-action]');
+      if (!actionEl) return;
+      event.preventDefault();
+      const action = actionEl.dataset.mineAction;
+      if (action === 'close') { closeDialog(); return; }
+      if (action === 'submit') { closeDialog(); await openSubmissionFlow(); return; }
+      if (action === 'detail') { closeDialog(); await openSubmissionDetailDialog(actionEl.dataset.id); return; }
+      if (action === 'logout') {
+        try { await submissionRequest({ type: 'submissionAuthLogout' }); toast('已退出模拟身份'); await openMySubmissionsDialog({ reviewOpen: true }); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === 'draft') {
+        try { const draft = await submissionRequest({ type: 'submissionDraftLoad', id: actionEl.dataset.id }); closeDialog(); await openSubmissionFlow({ draft }); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === 'draft-delete') {
+        try { await submissionRequest({ type: 'submissionDraftDelete', id: actionEl.dataset.id }); toast('草稿已删除'); await openMySubmissionsDialog({ reviewOpen: true }); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === 'review-unlock') {
+        const code = ($('[data-review-code]')?.value || '').trim();
+        if (!code) { toast('请输入维护者演示口令', true); return; }
+        try {
+          await submissionRequest({ type: 'submissionReviewUnlock', code });
+          toast('本地审核模式已开启');
+          await openMySubmissionsDialog({ reviewOpen: true });
+        } catch (error) { toast(error.message || '口令无效', true); }
+        return;
+      }
+      if (action === 'review-lock') {
+        try { await submissionRequest({ type: 'submissionReviewLock' }); toast('已退出本地审核模式'); await openMySubmissionsDialog({ reviewOpen: true }); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === 'import-review') {
+        closeDialog();
+        await runLocalInspect('sample', {
+          sample: 'review-console',
+          onInstalled: () => { toast('审核插件已导入并启用'); void openMySubmissionsDialog({ reviewOpen: true }); },
+          onCancel: () => { void openMySubmissionsDialog({ reviewOpen: true }); },
+        });
+        return;
+      }
+      if (action === 'open-review') {
+        const plugin = reviewPlugins.find((p) => p.id === actionEl.dataset.id) || reviewPlugin;
+        if (!plugin) { toast('审核插件不存在，请重新导入', true); return; }
+        try {
+          if (!plugin.enabled) await window.communityShell.configure(plugin.id, 'enable');
+          closeDialog();
+          await window.communityShell.open(plugin.id, { pageId: plugin.pages[0]?.id || 'queue' });
+        } catch (error) { toast(error.message || '打开审核台失败', true); }
+      }
+    });
+  }
+
   function communityRows() {
     return (window.communityShell?.list() || []).map((p) => {
+      if (p.local) return localPluginRow(p);
       const control = (action, title) => btn(title, 'small ghost', `data-community-command="${action}" data-plugin-id="${esc(p.id)}"`);
       const open = p.id === 'focus-counter' ? btn(p.enabled ? '打开示例' : p.installed ? '启用并打开' : '重新安装', 'small', 'data-community-demo') :
         !p.installed || p.blocked ? '' : !p.enabled ? control('enable', '启用') :
@@ -3995,7 +5984,7 @@
           ? action('install', update ? '查看更新' : removed ? '重新安装' : '安装') : '';
         const manage = official && removed && !plugin.reason
           ? btn('恢复预装版', 'small', `data-live-plugin-reinstall="${esc(plugin.id)}"`)
-          : local ? btn('管理', 'small ghost', 'data-live-settings-tab="plugins"') : '';
+          : '';
         const back = plugin.canRollback && !plugin.reason ? action('rollback', '回退') : '';
         const permissions = [...(plugin.permissions || []), ...(plugin.grants || [])];
         const summary = official ? '官方后台 · 本机可信，具有完整本地访问能力' : '社区 · ' +
@@ -4007,21 +5996,7 @@
       }).join('');
     }
     if (store.data?.warning) body = '<div class="dialog-notice">' + esc(store.data.warning) + '</div>' + body;
-    const offline = [...installed.values()].filter((p) => p.origin === 'builtin' &&
-      !(store.data?.plugins || []).some((item) => item.id === p.id)).map((p) => {
-      const label = p.uninstalled ? '已卸载' : p.status === 'enabled' ? '已安装' : '已停用';
-      const action = p.uninstalled ? btn('重新安装', 'small primary', `data-live-plugin-reinstall="${esc(p.id)}"`) :
-        btn('管理', 'small ghost', 'data-live-settings-tab="plugins"');
-      return settingsRow(esc(p.name) + ' · 官方预装', 'v' + esc(p.version) + ' · ' + label +
-        '<details><summary>权限详情</summary>本机可信插件，具备后台与本地数据访问能力。随客户端提供，可离线恢复。</details>', action);
-    }).join('');
-    const local = (window.communityShell?.list() || []).filter(p => !(store.data?.plugins || []).some(item => item.id === p.id))
-      .map((p) => settingsRow(esc(p.name) + (p.managed ? ' · 社区' : ' · 本地示例'),
-      'v' + esc(p.version) + ' · ' + (p.blocked ? '已封禁' : p.managed && p.installed && store.data?.online ? '已下架，可卸载' : !p.installed ? '已卸载' : p.enabled ? '已安装' : '已停用') +
-      '<details><summary>权限详情</summary>' + esc(p.permissions.join(' · ')) + '</details>',
-      btn('管理', 'small ghost', 'data-live-settings-tab="plugins"'))).join('');
-    body = local + offline + body;
-    return settingsSection('插件商店', '仅展示已验证的索引。社区插件独立运行，官方更新只替换后台。', body);
+    return settingsSection('发现插件', '仅展示已验证的索引。社区插件独立运行，官方更新只替换后台。', body);
   }
 
   function renderSettings() {
@@ -4030,7 +6005,7 @@
     const content = $('.app-content', page);
     if (!content) return;
 
-    const tab = SETTINGS_TABS.some(([key]) => key === state.settingsTab) ? state.settingsTab : 'general';
+    const tab = state.settingsTab === 'store' || SETTINGS_TABS.some(([key]) => key === state.settingsTab) ? state.settingsTab : 'general';
     const initial = bridge.initial || {};
     const ui = initial.ui_prefs || {};
     const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
@@ -4060,9 +6035,10 @@
     const plugins = Object.values(state.plugins || {});
     const enabledPlugins = plugins.filter((plugin) => plugin.status === 'enabled').length;
     const unread = (state.notifications || []).filter((row) => !row.read).length;
-    const mailCount = (mail.messages || []).length;
+    const mailCount = state.inboxTotal ?? (mail.messages || []).length;
     const factCount = (growth.facts || []).length;
-    const logs = (state.logs || []).slice(-12).reverse();
+    const logs = (state.logs || []).slice(-50).reverse().map(row => ({ ...row, message: String(row.message || '')
+      .replace(/[\w.+-]+@[\w.-]+|1[3-9]\d{9}/g, '[已隐藏]').replace(/(password|token|authorization|授权码)\s*[:=]\s*[^\s,]+/ig, '$1=[已隐藏]') }));
 
     const jobStates = { running: ['读取中', 'blue'], queued: ['排队', 'blue'], cancelling: ['正在取消', 'amber'], cancelled: ['已取消', ''], failed: ['失败', 'red'], interrupted: ['被中断', 'amber'], done: ['成功', 'green'], completed: ['成功', 'green'] };
     const jobRows = jobs.map((job) => {
@@ -4071,6 +6047,14 @@
     }).join('');
 
     const panels = {
+      about: `<button class="btn small ghost" data-version-details>查看版本与运行状态</button><section class="card island-about">
+        <div class="island-intro"><img src="../assets/archisles/art/stars.png" alt="">
+          <div><span class="archisles-logo" role="img" aria-label="Archisles"></span>
+          <p>个人行动工作台 · v${esc(window.workbench.version)}</p></div></div>
+        <h3>一个人，也可以拥有许多世界。</h3>
+        <p>准备秋招，找实习。用 Archisles 从邮件里提取笔试和面试安排，按公司找资料，跟进每一次投递。</p>
+        <button class="btn" data-live-settings-tab="plugins">查看随包插件</button>
+      </section>`,
       general: settingsSection('常规与外观', '这些设置立即生效，并保存在本机。',
         settingsRow('列表密度', '舒适适合日常浏览，紧凑适合招聘与邮件的大量记录。', `<div class="segment"><button class="${density === 'comfortable' ? 'active' : ''}" data-density="comfortable">舒适</button><button class="${density === 'compact' ? 'active' : ''}" data-density="compact">紧凑</button></div>`)
         + settingsRow('界面主题', '深色模式覆盖整套工作区，便签仍保留纸张质感；也可点任意页顶部的 ☾ 快速切换。', `<div class="segment"><button class="${theme === 'light' ? 'active' : ''}" data-theme-choice="light">浅色</button><button class="${theme === 'dark' ? 'active' : ''}" data-theme-choice="dark">深色</button></div>`)
@@ -4113,7 +6097,21 @@
         + settingsRow('备份范围', '成长事实、庆祝素材与本地效果、邮件记录与配置（授权码加密存储）都会进入备份。', tag('JSON', ''))
         + settingsRow('恢复方式', '旧 JSON 仅恢复内置状态。含业务库的备份只能恢复到客户端默认目录。导入前会保留原文件并在完成后重启，外部资料需单独备份。', tag('会重启', 'amber')))
       ,
-      plugins: settingsSection('插件管理', state.ledgerError || '停用会关闭页面与入口；卸载会移除入口，商店插件还会删除本机代码，数据可选择保留。',
+      plugins: settingsSection('本地导入', '只导入你信任的插件。文件保留在本机，无需上传。',
+        `<div class="local-import-card">
+          <div class="local-import-copy">
+            <div class="local-import-title">导入本地插件 ${tag('未经商店审核', 'amber')}</div>
+            <p>支持包含 manifest.json 的文件夹或 ZIP。导入前只检查文件，不会执行来稿代码；确认权限后才启用。</p>
+          </div>
+          <div class="local-import-actions">
+            ${btn('导入本地插件', 'small primary', 'data-local-import')}
+            <div class="local-import-links">
+              ${btn('第一次做插件', 'small ghost', 'data-local-guide')}
+              ${btn('复制 AI 开发说明', 'small ghost', 'data-local-copy-guide')}
+            </div>
+          </div>
+        </div>`)
+      + settingsSection('我的插件', state.ledgerError || '停用会保留代码与数据；卸载会移除运行副本和授权，默认保留数据，之后可从原记录重新导入继续使用。',
         communityRows() +
         (plugins.length ? plugins.filter(plugin => !window.communityShell?.find(plugin.id)?.managed).map((plugin) => {
           const approvals = (plugin.approvals || []).map(({ request }) =>
@@ -4133,14 +6131,21 @@
             `<div class="app-actions">${statusTag}${uninstalled ? btn('重新安装', 'small primary', `data-live-plugin-reinstall="${esc(plugin.id)}"`) : `<button class="switch ${on ? 'on' : ''}" data-live-plugin-toggle="${esc(plugin.id)}" aria-label="${on ? '停用' : '启用'}${esc(plugin.name)}"></button>${btn('卸载', 'small ghost', `data-live-plugin-uninstall="${esc(plugin.id)}"`)}`}</div>`);
         }).join('') : emptyState('插件快照不可用')))
       ,
-      store: storePanel(),
+      store: '<div class="island-store">' + storePanel() + '</div>',
       logs: settingsSection('运行记录', '只展示本机任务与错误，不包含邮箱授权码或邮件正文。',
         logs.length ? `<div class="list-card">${logs.map((row) => `<div class="list-row"><span class="date-cell">${timeText(row.at)}</span><div class="row-main"><div class="row-title"><span>${esc(row.message)}</span>${tag(row.level === 'error' ? '错误' : row.level === 'warn' ? '提醒' : '信息', row.level === 'error' ? 'red' : row.level === 'warn' ? 'amber' : '')}</div><div class="row-meta"><span>${esc(row.pluginId || '主进程')}</span></div></div></div>`).join('')}</div>` : emptyState('还没有运行记录'))
     };
 
+    const center = tab === 'plugins' || tab === 'store';
+    const section = center ? 'plugins' : tab;
+    const centerHead = `<div class="plugin-center-head">
+      <div class="plugin-switch">${[['plugins','我的插件'],['store','发现']].map(([key,name]) =>
+        `<button data-live-settings-tab="${key}" aria-pressed="${tab === key}">${name}</button>`).join('')}</div>
+      <div class="app-actions">${btn('我的投稿', 'small primary', 'data-submission-open="mine"')}${btn('开发者 PR 指南', 'small ghost', 'data-submission-open="pr-guide"')}</div>
+    </div>`;
     content.innerHTML = `${pageHead('设置', '应用级设置集中管理，业务规则留在各自页面')}
-      <div class="settings-layout"><nav class="settings-nav">${SETTINGS_TABS.map(([key, label]) => `<button class="${tab === key ? 'active' : ''}" data-live-settings-tab="${key}">${label}</button>`).join('')}</nav>
-      <div class="settings-body" data-live-settings-panel="true">${panels[tab]}</div></div>`;
+      <div class="settings-layout"><nav class="settings-nav" aria-label="设置分区">${SETTINGS_TABS.map(([key, label]) => `<button class="${section === key ? 'active' : ''}" aria-current="${section === key ? 'page' : 'false'}" data-live-settings-tab="${key}">${label}</button>`).join('')}</nav>
+      <div class="settings-body" data-live-settings-panel="true">${center ? centerHead : ''}${panels[tab]}</div></div>`;
     applyPluginVisibility();
   }
 
@@ -4170,6 +6175,7 @@
     const filter = $('.filter-card', page);
     if (filter) filter.remove();
     const headerActions = $('.app-page-head .app-actions', page);
+    if (headerActions && pluginEnabled('mail-workflow') && !headerActions.querySelector('[data-audit-pages]')) headerActions.insertAdjacentHTML('afterbegin', btn('完整记录','small ghost','data-audit-pages="tasks"'));
     if (headerActions && !$('[data-live-reminder-tick]', headerActions)) {
       headerActions.insertAdjacentHTML('afterbegin', btn('执行到期提醒', 'small ghost', 'data-live-reminder-tick'));
     }
@@ -4338,16 +6344,7 @@
       }
       (async () => {
         try {
-          const kept = new Set(draft.map((row) => row.id).filter((id) => id != null));
-          for (const rule of initial) {
-            if (kept.has(rule.id)) continue;
-            await run('mail-workflow', 'reminder.rules', { id: rule.id, event_type: type, offset_minutes: rule.offset, enabled: rule.enabled, remove: true });
-          }
-          for (const row of draft) {
-            const original = initial.find((rule) => rule.id === row.id);
-            if (original && original.offset === row.offset && !!original.enabled === row.enabled && (original.channel || 'both') === row.channel) continue;
-            await run('mail-workflow', 'reminder.rules', { id: row.id, create: row.id == null, event_type: type, offset_minutes: row.offset, enabled: row.enabled, channel: row.channel });
-          }
+          await run('mail-workflow', 'reminder.rules', { event_type: type, initial, batch: draft });
           closeDialog();
           toast('提醒规则已保存');
           await refreshPluginViews();
@@ -4425,8 +6422,41 @@
     catch (error) { toast(error.message, true); }
   }
 
-  function openReminderTask(id) {
-    const task = ((mailData().audit || state.audit || {}).tasks || []).find((row) => String(row.id) === String(id));
+  async function openAuditPages(kind, page = 0, query = '') {
+    try {
+      const result = await run('mail-workflow','mail.history',{ kind, page, query, limit: 30 });
+      const tasks = kind === 'tasks';
+      state.auditCache ||= { tasks: new Map(), attempts: new Map() };
+      state.auditCache[kind].clear();
+      for (const row of result.rows) state.auditCache[kind].set(String(row.id),row);
+      openDialog({title: tasks ? '全部提醒任务' : '全部投递尝试',desc: '邮件插件 · 共 ' + result.total + ' 条',body:
+        `<div class="app-actions"><input class="control" placeholder="公司名称" value="${esc(query)}" data-audit-query>
+        <button class="btn small" data-audit-search>查找</button><button class="btn small" data-audit-pages="${tasks ? 'attempts' : 'tasks'}">${tasks ? '投递尝试' : '提醒任务'}</button></div>
+        ${result.rows.map(row=>`<div class="list-row"><div class="row-main">${esc(row.company || '未关联公司')} · ${esc(timeText(row.due_at || row.started_at))} · ${esc(statusOf(row.state)[0])}</div><button class="btn small" data-live-reminder-${tasks?'task':'attempt'}="${esc(row.id)}">详情</button></div>`).join('') || emptyState('没有匹配记录')}
+        <div class="app-actions"><button class="btn small" data-audit-prev ${result.page ? '' : 'disabled'}>上一页</button>${result.page+1}/${result.count||1}<button class="btn small" data-audit-next ${result.page+1<result.count?'':'disabled'}>下一页</button></div>` });
+      $('[data-audit-prev]').onclick = () => openAuditPages(kind,result.page-1,query);
+      $('[data-audit-next]').onclick = () => openAuditPages(kind,result.page+1,query);
+      $('[data-audit-search]').onclick = () => openAuditPages(kind,0,$('[data-audit-query]').value.trim());
+    } catch (error) { toast(error.message,true); }
+  }
+  function reminderEventButton(record) {
+    const data = mailData();
+    const messageId = data.source === 'plugin' && plugin('mail-workflow')?.events?.find(e => String(e.id) === String(record.event_id))?.message_id;
+    const event = state.events.find(e => data.source === 'plugin' ? messageId && e.message_id === messageId : String(e.id) === String(record.event_id));
+    return btn(event ? '查看对应场次' : '场次不可用', 'small ghost', `data-return-task="${esc(record.task_id || record.id)}" data-notice-event="${esc(event?.id || '')}"`);
+  }
+  async function openReminderTask(id) {
+    let attempts = (mailData().audit || state.audit || {}).attempts || [];
+    if (pluginEnabled('mail-workflow') && mailData().source === 'plugin') {
+      try {
+        const [info, related] = await Promise.all(['tasks','attempts'].map(kind => run('mail-workflow','mail.history',{ kind, taskId:id, limit:100 })));
+        state.auditCache ||= { tasks:new Map(), attempts:new Map() };
+        if (info.rows.length) state.auditCache.tasks.set(String(id),info.rows[0]);
+        attempts = related.rows;
+        for (const row of attempts) state.auditCache.attempts.set(String(row.id),row);
+      } catch (error) { toast(error.message,true); }
+    }
+    const task = ((mailData().audit || state.audit || {}).tasks || []).find((row) => String(row.id) === String(id)) || state.auditCache?.tasks.get(String(id));
     if (!task) { toast('任务已变化，请刷新后重试', true); return; }
     const due = parse(task.due_at);
     const stateLabel = statusOf(task.state);
@@ -4437,8 +6467,10 @@
       body: `<div class="form-grid">
         ${field('状态', stateLabel[0])}
         ${field('提前量', offsetLabel(task.offset_minutes || 0))}
+        ${reminderEventButton(task)}
         ${field('安排版本', task.revision ?? '')}
         ${field('已尝试', task.attempts ?? '')}
+        ${attempts.filter(a => String(a.task_id) === String(task.id)).map(a => btn('查看尝试 · ' + a.started_at, 'small ghost', `data-live-reminder-attempt="${esc(a.id)}"`)).join('')}
         ${field('原因', task.reason || '', true)}
         ${task.error ? field('错误', task.error, true) : ''}
       </div>
@@ -4450,7 +6482,7 @@
   }
 
   function openReminderAttempt(id) {
-    const attempt = ((mailData().audit || state.audit || {}).attempts || []).find((row) => String(row.id) === String(id));
+    const attempt = ((mailData().audit || state.audit || {}).attempts || []).find((row) => String(row.id) === String(id)) || state.auditCache?.attempts.get(String(id));
     if (!attempt) { toast('投递记录已变化，请刷新后重试', true); return; }
     const started = parse(attempt.started_at);
     const stateLabel = statusOf(attempt.state);
@@ -4461,8 +6493,8 @@
       body: `<div class="form-grid">
         ${field('结果', stateLabel[0])}
         ${field('服务器响应', attempt.response || attempt.error || '无')}
-        ${field('任务', attempt.task_id ?? '')}
-        ${field('安排', attempt.event_id ?? '')}
+        ${btn('返回任务 ' + attempt.task_id, 'small ghost', `data-live-reminder-task="${esc(attempt.task_id)}"`)}
+        ${reminderEventButton(attempt)}
         ${field('说明', '“已接受”只表示服务器接收请求；SMTP 不能确认最终送达，因此未知结果保留可重试入口。', true)}
       </div>
       <div class="app-actions" style="margin-top:12px"><span class="spacer"></span>${btn('关闭', 'small ghost', 'data-live-close')}</div>`
@@ -4557,7 +6589,7 @@
       event.stopPropagation();
       event.preventDefault();
       const inRecruitment = !!dateTrigger.closest('#page-recruitment');
-      openDateRangeDialog(inRecruitment ? (state.recruitSource === 'sma' ? 'sma' : 'recruitment') : 'timeline');
+      openDateRangeDialog(inRecruitment ? 'recruitment' : 'timeline');
       return;
     }
     const clearTrigger = event.target.closest('#page-recruitment [data-clear-filters], #page-timeline [data-clear-filters]');
@@ -4565,27 +6597,8 @@
     event.stopPropagation();
     event.preventDefault();
     if (clearTrigger.closest('#page-recruitment')) {
-      if (state.recruitSource === 'sma') {
-        state.smaStatus = '';
-        state.smaBatch = '';
-        state.smaIndustry = '';
-        state.smaLocation = '';
-        state.smaKeyword = '';
-        state.smaDateFrom = '';
-        state.smaDateTo = '';
-        state.smaPage = 1;
-        void renderSma();
-      } else {
-        state.postingStatus = null;
-        state.postingPage = 1;
-        state.postingKeyword = '';
-        state.postingFilterStatus = 'kept';
-        state.postingDegree = '';
-        state.postingHasLink = '';
-        state.postingDateFrom = '';
-        state.postingDateTo = '';
-        renderRecruitment();
-      }
+      resetRecruitView();
+      void renderRecruitment();
       toast('已清空筛选');
     } else {
       state.eventKeyword = '';
@@ -4614,10 +6627,9 @@
       counts.set(key, (counts.get(key) || 0) + 1);
     };
     if (scope === 'recruitment') {
-      state.postings.forEach((posting) => bump(posting.msg_time));
-      if (state.recruitSource === 'sma' && state.smaData && Array.isArray(state.smaData.rows)) {
-        state.smaData.rows.forEach((row) => bump(row.full_date ? `${row.full_date}T00:00:00` : ''));
-      }
+      // 月历染色直接读服务端 facets.days：整库每天的条数已经在 SQL 里聚合好，不用当前页去猜
+      const days = state.recruit.data?.facets?.days || {};
+      for (const [key, count] of Object.entries(days)) counts.set(key, Number(count) || 0);
     } else if (scope === 'mail') {
       (mailData().messages || []).forEach((row) => bump(row.received_at));
     } else if (scope === 'materials') {
@@ -4689,10 +6701,9 @@
     const dates = [];
     const push = (value) => { const date = parse(value); if (date) dates.push(date); };
     if (scope === 'recruitment') {
-      state.postings.forEach((posting) => push(posting.msg_time));
-      if (state.smaData && Array.isArray(state.smaData.rows)) state.smaData.rows.forEach((row) => push(row.full_date ? `${row.full_date}T00:00:00` : ''));
-    } else if (scope === 'sma') {
-      if (state.smaData && Array.isArray(state.smaData.rows)) state.smaData.rows.forEach((row) => push(row.full_date ? `${row.full_date}T00:00:00` : ''));
+      const keys = Object.keys(state.recruit.data?.facets?.days || {}).sort();
+      const latest = keys.length ? parse(`${keys[keys.length - 1]}T12:00:00`) : null;
+      if (latest) dates.push(latest);
     } else if (scope === 'mail') {
       (mailData().messages || []).forEach((row) => push(row.received_at));
     } else if (scope === 'mailPending') {
@@ -4714,7 +6725,7 @@
 
   /** 双月范围选择：预设 chips + 两天一月历，点两端选区间，应用后才写状态。 */
   function openDateRangeDialog(scope) {
-    const isPosting = scope === 'recruitment';
+    const view = scope === 'recruitment' ? recruitView() : null;
     const current = {
       mail: [state.mailDateFrom, state.mailDateTo],
       mailPending: [state.mailPendingDateFrom, state.mailPendingDateTo],
@@ -4723,11 +6734,10 @@
       reminderTask: [state.reminderTaskDateFrom, state.reminderTaskDateTo],
       reminderAttempt: [state.reminderAttemptDateFrom, state.reminderAttemptDateTo],
       growth: [state.growthFrom, state.growthTo],
-      recruitment: [state.postingDateFrom, state.postingDateTo],
-      sma: [state.smaDateFrom, state.smaDateTo],
+      recruitment: view ? [view.from, view.to] : ['', ''],
       timeline: [state.eventDateFrom, state.eventDateTo]
     }[scope] || [state.eventDateFrom, state.eventDateTo];
-    const titles = { recruitment: '按发布时间筛选', sma: '按发布日期筛选', mail: '按接收时间筛选', mailPending: '按接收时间筛选', materials: '按资料更新时间筛选', reminder: '按任务到期时间筛选', reminderTask: '按任务到期时间筛选', reminderAttempt: '按投递时间筛选', growth: '按成长记录时间筛选' };
+    const titles = { recruitment: recruitIsSma() ? '按发布日期筛选' : '按发布时间筛选', mail: '按接收时间筛选', mailPending: '按接收时间筛选', materials: '按资料更新时间筛选', reminder: '按任务到期时间筛选', reminderTask: '按任务到期时间筛选', reminderAttempt: '按投递时间筛选', growth: '按成长记录时间筛选' };
     dpState.scope = scope;
     dpState.from = current[0];
     dpState.to = current[1];
@@ -4746,6 +6756,28 @@
   }
 
   document.addEventListener('click', (event) => {
+    if (event.target.closest('[data-local-import]')) { event.preventDefault(); openLocalImportChooser({}); return; }
+    if (event.target.closest('[data-local-guide]')) { event.preventDefault(); void openLocalGuide(); return; }
+    if (event.target.closest('[data-local-copy-guide]')) { event.preventDefault(); void copyLocalGuide(); return; }
+    const submissionOpen = event.target.closest('[data-submission-open]');
+    if (submissionOpen) {
+      event.preventDefault();
+      const target = submissionOpen.dataset.submissionOpen;
+      if (target === 'submit') void openSubmissionFlow();
+      else if (target === 'mine') void openMySubmissionsDialog();
+      else if (target === 'pr-guide') void openPrGuideDialog();
+      return;
+    }
+    const localReimport = event.target.closest('[data-local-reimport]');
+    if (localReimport) { event.preventDefault(); openLocalImportChooser({ reimportOf: localReimport.dataset.localReimport }); return; }
+    const localManage = event.target.closest('[data-local-manage]');
+    if (localManage) {
+      event.preventDefault();
+      void window.communityShell.request({ type: 'details', pluginId: localManage.dataset.localManage })
+        .then((plugin) => window.workbenchLiveData.showCommunityDetails(plugin))
+        .catch((error) => toast(error.message || '未能读取插件详情', true));
+      return;
+    }
     // 主题与密度：原型的 setTheme / setDensity 不是全局函数，persist.js 的 hook 接不上，
     // 这里在原型改完 DOM 之后把结果写回主进程，刷新后才是同一个状态。
     if (event.target.closest('[data-density], [data-theme-toggle], [data-theme-choice]')) {
@@ -4772,7 +6804,12 @@
     if (taskOpen) {
       event.preventDefault();
       document.querySelectorAll('.action-menu').forEach((node) => node.remove());
-      if (taskOpen.dataset.liveTaskOpen === 'community') {
+      const { entryKind, entryId, pluginId } = taskOpen.dataset;
+      if (entryKind !== 'community' && !pluginEnabled(pluginId)) { toast('该插件已停用'); return; }
+      if (entryKind === 'mail') { livePage('inbox'); openMailJob(entryId); }
+      else if (entryKind === 'group') { livePage('recruitment'); void openRecruitMessagesDialog(entryId); }
+      else if (entryKind === 'reminder') livePage('reminders');
+      else if (taskOpen.dataset.liveTaskOpen === 'community') {
         const plugin = window.communityShell.find(taskOpen.dataset.pluginId);
         if (plugin) void window.communityShell.open(plugin.id, { pageId: plugin.pages[0].id });
       } else livePage(taskOpen.dataset.liveTaskOpen);
@@ -4798,15 +6835,102 @@
       return;
     }
     // 外链一律交给系统浏览器：渲染进程不能发请求，窗口也不允许新开页面
+    const importing = event.target.closest('[data-import-source]');
+    if (importing) {
+      importing.disabled = true;
+      const source = importing.dataset.importSource;
+      const request = source === 'mail' ? run('mail-workflow', 'mail.import', {}) :
+        run('recruitment', 'postings.import', { source: source === 'sma' ? 'sma' : 'wechat' });
+      void request.then(async result => {
+        if (!result?.cancelled) {
+          await refreshPluginViews({ full: true });
+          toast('已完成导入，请核对记录');
+        }
+      }).catch(error => toast(error.message, true)).finally(() => { importing.disabled = false; });
+      return;
+    }
+    if (event.target.closest('[data-group-settings]')) {
+      const source = recruitSource();
+      openDialog({ title: '管理微信群', desc: '暂停定时同步会保留历史记录', hideFooter: true,
+        body: `<div class="form-grid"><label class="form-field">名称<input data-group-name value="${esc(source.name)}"></label>
+        <label class="form-field">同步间隔（30m、2h 或 off）<input data-group-interval value="${esc(source.schedule || 'off')}"></label></div>
+        <div class="app-actions"><button class="btn" data-group-pause>暂停定时同步</button><button class="btn primary" data-group-save>保存</button></div>` });
+      $('[data-group-pause]').onclick = () => { $('[data-group-interval]').value = 'off'; };
+      $('[data-group-save]').onclick = async () => {
+        const name = $('[data-group-name]').value.trim();
+        if (!name) { toast('名称不能为空', true); return; }
+        try {
+          await run('recruitment', 'sources.update', { id: source.id, name, schedule: $('[data-group-interval]').value.trim() });
+          closeDialog();
+          await reloadRecruitment();
+        } catch (error) { toast(error.message, true); }
+      };
+      return;
+    }
+    const batch = event.target.closest('[data-batch-ai]');
+    if (batch) {
+      if (!batch.dataset.running) void evaluateBatch(batch.dataset.batchAi, batch);
+      return;
+    }
+    const stepChat = event.target.closest('[data-chat-step]');
+    if (stepChat && state.recruit.chat) {
+      state.recruit.chat.offset = Math.max(0, (state.recruit.chat.offset || 0) + 50 * Number(stepChat.dataset.chatStep));
+      void loadRecruitMessages();
+      return;
+    }
+    const origin = event.target.closest('[data-task-source]');
+    if (origin) {
+      const { taskSource: kind, originId: id } = origin.dataset;
+      const page = { event: 'timeline', material: 'materials', sma: 'recruitment', posting: 'recruitment' }[kind];
+      if (!page || pluginDisabled(PAGE_PLUGIN[page])) { toast('来源插件已停用', true); return; }
+      livePage(page);
+      if (kind === 'event') void openEventDialog(id);
+      else if (kind === 'material') void openMaterialReader(id);
+      else void api('/opportunity?kind=' + kind + '&id=' + encodeURIComponent(id)).then(result => {
+        if (!result.ok || !result.data) return toast('原招聘机会已移除', true);
+        if (kind === 'sma') openSmaDialog(id, result.data);
+        else void openPostingDialog(id, result.data);
+      });
+      return;
+    }
+    const jumpTask = event.target.closest('[data-notice-event]');
+    if (jumpTask) {
+      if (jumpTask.dataset.noticeEvent) {
+        const taskId = jumpTask.dataset.returnTask;
+        void openEventDialog(jumpTask.dataset.noticeEvent).then(() => {
+          if (taskId && $('#dialog-body [data-live-event-status]')) $('#dialog-body').insertAdjacentHTML('afterbegin', btn('返回提醒任务','small ghost',`data-live-reminder-task="${esc(taskId)}"`));
+        });
+      }
+      else toast('场次已移除，投递记录仍保留', true);
+      return;
+    }
+    const prepare = event.target.closest('[data-prepare-task]');
+    if (prepare) {
+      prepare.disabled = true;
+      void bridge.write('todo.create', { name: prepare.dataset.prepareTask, priority: 'P1', source: { kind: prepare.dataset.originKind, id: prepare.dataset.originId } }).then(async result => {
+        if (!result.ok) throw new Error(result.error);
+        await window.workbenchLiveTodos?.reload();
+        prepare.textContent = '已加入 Top Todo';
+      }).catch(error => { prepare.disabled = false; toast(error.message, true); });
+      return;
+    }
+    if (event.target.closest('[data-compare-source]')) { compareSources(); return; }
     const urlTrigger = event.target.closest('[data-live-open-url]');
     if (urlTrigger) {
       event.preventDefault();
       const url = urlTrigger.dataset.liveOpenUrl;
       if (typeof bridge.openExternal !== 'function') { toast('当前版本不支持打开外部链接', true); return; }
-      void bridge.openExternal(url).then(() => toast('已在浏览器中打开')).catch((error) => toast(error.message || '打开链接失败', true));
+      const { applyId, applyKind } = urlTrigger.dataset;
+      const row = applyId && opportunity(applyId);
+      void bridge.openExternal(url).then(() => {
+        if (!row) { toast('已在浏览器中打开'); return; }
+        closeDialog();
+        pendingReturn = { kind: applyKind, row };
+        setTimeout(showReturn, 650);
+      }).catch(error => toast(error.message || '打开链接失败', true));
       return;
     }
-    // 页头的「刷新本地库」：重读客户端库并重绘，不发任何网络请求
+    // 招聘来源或列表读取失败时重试：重读客户端库并重绘，不发任何网络请求
     const refreshTrigger = event.target.closest('[data-live-refresh]');
     if (refreshTrigger) {
       event.preventDefault();
@@ -4851,12 +6975,11 @@
       event.preventDefault();
       const from = dpState.from;
       const to = dpState.to || dpState.from;
-      if (dpState.scope === 'sma') {
-        state.smaDateFrom = from; state.smaDateTo = to; state.smaPage = 1;
-        void renderSma();
-      } else if (dpState.scope === 'recruitment') {
-        state.postingDateFrom = from; state.postingDateTo = to; state.postingPage = 1;
-        renderRecruitment();
+      if (dpState.scope === 'recruitment') {
+        const view = recruitView();
+        view.from = from; view.to = to;
+        state.recruit.page = 1;
+        void renderRecruitment();
       } else if (dpState.scope === 'mail') {
         state.mailDateFrom = from; state.mailDateTo = to; renderInbox();
       } else if (dpState.scope === 'mailPending') {
@@ -4899,8 +7022,8 @@
       if (act === 'time') { openEventTimeDialog(record); return; }
       if (act === 'delete') { confirmDeleteEvent(record); return; }
       if (act === 'verify') {
-        void commit('event.verify', { id: record.id, verified: !record.time_verified }, record.time_verified ? '已撤销时间确认' : '已标记时间正确')
-          .then((done) => { if (done) return openEventDialog(record.id); return undefined; });
+        void commit('event.verify', { id: record.id, verified: !record.time_verified }, parse(record.start_time) ? (record.time_verified ? '已撤销时间确认' : '已确认日程时间') : (record.time_verified ? '已移回待定列表' : '已收进「暂未定时」，可随时填写时间'))
+          .then((done) => { if (done) return parse(record.start_time) ? openEventDialog(record.id) : closeDialog(); });
         return;
       }
       if (act === 'time-save') {
@@ -4908,7 +7031,7 @@
         $$('#dialog-body [data-time-key]').forEach((input) => {
           payload[input.dataset.timeKey] = input.value ? new Date(input.value).toISOString() : null;
         });
-        void commit('event.time', payload, '时间已保存').then((done) => { if (done) closeDialog(); });
+        void commit('event.time', payload, payload.start_time ? '时间已保存，可在时间线和月历查看' : '已保存到「时间待定」下的「暂未定时」').then((done) => { if (done) closeDialog(); });
         return;
       }
       if (act === 'delete-confirm') {
@@ -4923,7 +7046,62 @@
         .then((done) => { if (done) closeDialog(); });
       return;
     }
+    /* ------------------------- 招聘来源：同步、添加微信群、待确认队列 ------------------------- */
+    const recruitSync = event.target.closest('[data-live-recruit-sync]');
+    if (recruitSync) { event.preventDefault(); void runRecruitSync(recruitSync.dataset.liveRecruitSync); return; }
+    const recruitMessages = event.target.closest('[data-live-recruit-messages]');
+    if (recruitMessages) { event.preventDefault(); void openRecruitMessagesDialog(recruitMessages.dataset.liveRecruitMessages); return; }
+    const recruitMsgType = event.target.closest('[data-recruit-msg-type]');
+    if (recruitMsgType) { event.preventDefault(); void toggleRecruitChatType(recruitMsgType.dataset.recruitMsgType); return; }
+    if (event.target.closest('[data-recruit-msg-default]')) { event.preventDefault(); void setRecruitChatTypes('default'); return; }
+    if (event.target.closest('[data-recruit-msg-all]')) { event.preventDefault(); void setRecruitChatTypes('all'); return; }
+    const recruitChatSync = event.target.closest('[data-live-recruit-chat-sync]');
+    if (recruitChatSync) {
+      event.preventDefault();
+      const chat = state.recruit.chat;
+      if (chat) void runRecruitSync(chat.sourceId, { refreshChat: true });
+      return;
+    }
+    if (event.target.closest('[data-live-recruit-sma-sync]')) {
+      event.preventDefault();
+      void run('recruitment', 'sma.sync', {}).then(() => {
+        toast('已开始同步校招库，完成后计数会自动更新');
+        setTimeout(() => { void reloadRecruitment(); }, 5000);
+      }).catch((error) => toast(error.message || '启动校招库同步失败', true));
+      return;
+    }
+    if (event.target.closest('[data-live-recruit-add]')) {
+      event.preventDefault();
+      state.recruit.adding = null;
+      void openRecruitAddDialog();
+      return;
+    }
+    if (event.target.closest('[data-live-recruit-config]')) { event.preventDefault(); void saveRecruitWechatConfig(); return; }
+    if (event.target.closest('[data-live-recruit-recheck]')) { event.preventDefault(); void recheckRecruitAdd(); return; }
+    const addRoom = event.target.closest('[data-live-recruit-add-room]');
+    if (addRoom) {
+      event.preventDefault();
+      void addRecruitRoom(addRoom.dataset.liveRecruitAddRoom, addRoom.dataset.recruitAddName || '');
+      return;
+    }
+    const recruitPending = event.target.closest('[data-live-recruit-pending]');
+    if (recruitPending) { event.preventDefault(); void openCandidateDialog(recruitPending.dataset.liveRecruitPending); return; }
+    const candidateConfirm = event.target.closest('[data-live-candidate-confirm]');
+    if (candidateConfirm) { event.preventDefault(); void resolveRecruitCandidate(candidateConfirm.dataset.liveCandidateConfirm, 'confirm'); return; }
+    const candidateReject = event.target.closest('[data-live-candidate-reject]');
+    if (candidateReject) { event.preventDefault(); void resolveRecruitCandidate(candidateReject.dataset.liveCandidateReject, 'reject'); return; }
     /* ------------------------- 邮件 · 提醒 · 资料 · 成长 · 庆祝 ------------------------- */
+    const ignoreMessage = event.target.closest('[data-live-mail-ignore]');
+    if (ignoreMessage) {
+      const id = ignoreMessage.dataset.liveMailIgnore;
+      ignoreMessage.disabled = true;
+      void readMailMessage(id).then(mail => resolveMessage(mail, { id, pending_only: true, patch: { ignore: true } }))
+        .then(() => { if (ignoreMessage.isConnected) closeDialog(); return refreshPluginViews(); })
+        .catch(error => { ignoreMessage.disabled = false; toast(error.message, true); });
+      return;
+    }
+    const historyStep = event.target.closest('[data-history-step]');
+    if (historyStep) { state.historyPage += Number(historyStep.dataset.historyStep); renderInbox(); return; }
     const mailReviewTrigger = event.target.closest('[data-live-mail-review]');
     if (mailReviewTrigger) { event.preventDefault(); void openMailReviewDialog(mailReviewTrigger.dataset.liveMailReview); return; }
     const mailSettingsTrigger = event.target.closest('[data-live-mail-settings]');
@@ -5019,6 +7197,13 @@
         await run('learning-materials', 'root.scan', { id: root.id });
         closeDialog(); toast('目录已关联并完成扫描'); await refreshPluginViews();
       }).catch((error) => toast(error.message, true));
+      return;
+    }
+    const rebind = event.target.closest('[data-rebind]');
+    if (rebind) {
+      if (!confirm('选择新目录，将按原有相对路径重新扫描并保留学习记录。请确认是同一批资料。')) return;
+      void run('learning-materials', 'root.update', { id: rebind.dataset.rebind, rebind: true })
+        .then(async () => { await refreshPluginViews(); openMaterialRoots(); }).catch(error => toast(error.message, true));
       return;
     }
     const patternEdit = event.target.closest('[data-live-root-pattern-edit]');
@@ -5123,6 +7308,18 @@
         .catch((error) => toast(error.message, true));
       return;
     }
+    const archive = event.target.closest('[data-company-archive]');
+    if (archive) {
+      void commit('company.archive', { id: archive.dataset.companyArchive, archived: !state.archivedOnly }, state.archivedOnly ? '已恢复跟进' : '已归档，投递和日程保留');
+      return;
+    }
+    const unlink = event.target.closest('[data-company-unlink]');
+    if (unlink) {
+      if (window.confirm('只解除这条投递关联？公司、备注和招聘状态将保留。')) {
+        void commit('company.unlink', { id: unlink.dataset.companyUnlink, companyId: unlink.dataset.owner }, '已解除关联');
+      }
+      return;
+    }
     const companyMaterials = event.target.closest('[data-live-company-materials]');
     if (companyMaterials) {
       event.preventDefault();
@@ -5142,6 +7339,27 @@
     const growthRule = event.target.closest('[data-live-growth-rule]');
     if (growthRule) { event.preventDefault(); openGrowthRule(growthRule.dataset.liveGrowthRule); return; }
     if (event.target.closest('[data-live-growth-rules]')) { event.preventDefault(); openAllGrowthRules(); return; }
+    const bin = event.target.closest('[data-growth-bin]');
+    if (bin) {
+      const entries = plugin('growth-archive')?.recycle || [];
+      openDialog({ title: '成长回收站', desc: '撤销的成就不会因重算重新出现，可在这里恢复。', body: entries.map(row =>
+        `<div class="list-row"><span class="row-main">${row.unlock ? '成就' : '时刻'} · ${esc(row.data.title)}</span><button class="btn small" data-restore-growth="${esc(row.id)}">恢复</button></div>`).join('') || emptyState('回收站为空') });
+      return;
+    }
+    const change = event.target.closest('[data-restore-growth],[data-revoke-growth]');
+    if (change) {
+      const revoke = change.hasAttribute('data-revoke-growth');
+      if (revoke && !confirm('撤销这项成就并移至回收站？来源记录仍保留。')) return;
+      void run('growth-archive', 'growth.moment.edit', { id: change.dataset.restoreGrowth || change.dataset.revokeGrowth, revoke, restore: !revoke })
+        .then(async () => { closeDialog(); await refreshPluginViews(); toast(revoke ? '已撤销成就' : '已恢复'); }).catch(error => toast(error.message, true));
+      return;
+    }
+    const editing = event.target.closest('[data-edit-moment]');
+    if (editing) {
+      const moment = growthData().facts.find(item => item.id === editing.dataset.editMoment);
+      if (moment) openGrowthMoment(moment);
+      return;
+    }
     if (event.target.closest('[data-live-growth-moment]')) { event.preventDefault(); openGrowthMoment(); return; }
     if (event.target.closest('[data-live-moment-save]')) { event.preventDefault(); void saveGrowthMoment(); return; }
     if (event.target.closest('[data-live-growth-settings]')) { event.preventDefault(); openGrowthSettings(); return; }
@@ -5169,12 +7387,21 @@
       return;
     }
 
+    const diagnostics = event.target.closest('[data-version-details]');
+    if (diagnostics) {
+      const lines = ['Archisles ' + bridge.version, ...Object.values(state.plugins || {}).map(p => [p.name || p.id, p.version || p.manifest?.version, p.status].filter(Boolean).join(' · '))];
+      openDialog({ title:'版本与运行状态', desc:'仅包含客户端和插件信息', body: `<textarea class="control" readonly rows="9" style="width:100%">${esc(lines.join('\n'))}</textarea>` });
+      return;
+    }
+    const moreAudit = event.target.closest('[data-audit-pages]');
+    if (moreAudit) { void openAuditPages(moreAudit.dataset.auditPages); return; }
     const settingsTab = event.target.closest('[data-live-settings-tab]');
     if (settingsTab) {
       event.preventDefault();
       state.settingsTab = settingsTab.dataset.liveSettingsTab;
       renderSettings();
       if (state.settingsTab === 'store' && state.pluginStore.status === 'idle') void loadPluginStore();
+      if (state.settingsTab === 'plugins') void window.communityShell?.refresh(true).catch(() => {});
       return;
     }
 
@@ -5474,14 +7701,9 @@
     if (pageTrigger) {
       const key = pageTrigger.dataset.livePage;
       const step = Number(pageTrigger.dataset.liveStep) || 0;
-      if (key === 'recruitment') {
-        state.postingPage += step;
-        renderRecruitment();
-        const card = $('#page-recruitment .app-content > .list-card');
-        if (card) card.scrollTop = 0;
-      } else if (key === 'sma') {
-        state.smaPage += step;
-        void renderSma().then(() => { const card = $('#page-recruitment .app-content > .list-card'); if (card) card.scrollTop = 0; });
+      if (key === 'recruitment' || key === 'sma') {
+        state.recruit.page = Math.max(1, state.recruit.page + step);
+        void renderRecruitment().then(() => { const card = $('#page-recruitment .app-content > .list-card'); if (card) card.scrollTop = 0; });
       } else if (key === 'companies') {
         state.companyPage += step;
         renderCompanies();
@@ -5491,32 +7713,26 @@
       }
       return;
     }
-    // 招聘页两个页签：左边抓取到的机会，右边整份校招库
-    const recruitTab = event.target.closest('#page-recruitment .tabs .tab');
+    // 招聘页签：一个来源一个页签（校招库 + 每个微信群），点哪个切哪个
+    const recruitTab = event.target.closest('#page-recruitment [data-recruit-source]');
     if (recruitTab) {
-      const index = [...recruitTab.parentElement.children].indexOf(recruitTab);
-      const next = index === 1 ? 'sma' : 'postings';
-      if (next !== state.recruitSource) {
-        state.recruitSource = next;
-        if (next === 'sma') { state.smaPage = 1; state.smaData = null; }
+      const next = recruitTab.dataset.recruitSource;
+      if (next && next !== state.recruit.sourceId) {
+        state.recruit.sourceId = next;
+        state.recruit.page = 1;
+        state.recruit.data = null;
+        void renderRecruitment();
       }
-      renderRecruitment();
       return;
     }
-    // 招聘状态 chips：原型只切高亮，这里按状态真的筛一遍
+    // 招聘状态 chips：按状态真的筛一遍（分页由服务端做）
     const chip = event.target.closest('#page-recruitment [data-chips] .filter-chip');
     if (chip) {
       const order = [null, 'pending', 'interested', 'applied', 'ignored'];
       const index = [...chip.parentElement.children].indexOf(chip);
-      if (state.recruitSource === 'sma') {
-        state.smaStatus = order[index] ?? '';
-        state.smaPage = 1;
-        void renderSma();
-        return;
-      }
-      state.postingStatus = order[index] ?? null;
-      state.postingPage = 1;
-      renderRecruitment();
+      recruitView().status = order[index] ?? '';
+      state.recruit.page = 1;
+      void renderRecruitment();
       return;
     }
     // 「清空筛选」与日期按钮已在捕获阶段处理，这里不再重复，避免两套提示
@@ -5546,6 +7762,14 @@
     if (target.matches('[data-live-reminder-channel]')) { state.reminderChannel = target.value; renderReminders(); return; }
     if (target.matches('[data-live-growth-category]')) { state.growthCategory = target.value; renderGrowth(); return; }
     if (!(target instanceof HTMLSelectElement)) return;
+    if (target.matches('[data-confirm-stage]')) {
+      const id = target.dataset.confirmStage;
+      target.disabled = true;
+      void commit('event.stage', { id, stage: target.value }, '已更新轮次').then(() => {
+        if (target.isConnected) void openEventDialog(id);
+      });
+      return;
+    }
     if (target.matches('[data-live-event-status]')) {
       const id = target.dataset.liveEventStatus;
       const previous = state.events.find((row) => String(row.id) === String(id))?.status;
@@ -5553,21 +7777,14 @@
         .then((done) => { if (done) return closeDialog(); if (previous) target.value = previous; return undefined; });
       return;
     }
-    if (target.matches('[data-live-posting-status]')) {
-      void commit('posting.status', { id: target.dataset.livePostingStatus, status: target.value }, `已标记为「${(POSTING_STATUS[target.value] || [target.value])[0]}」`)
-        .then((done) => { if (done) closeDialog(); });
-      return;
-    }
-    if (target.matches('[data-live-sma-status]')) {
-      const id = target.dataset.liveSmaStatus;
-      const value = target.value;
-      void bridge.write('smaPosting.status', { id, status: value }).then(async (result) => {
-        if (!result.ok) { toast(result.error || '状态保存失败', true); return; }
-        toast(`已标记为「${(POSTING_STATUS[value] || [value])[0]}」`);
-        closeDialog();
-        await load();
-        renderRecruitment();
-      });
+    if (target.matches('[data-status-kind]')) {
+      const { statusKind, statusId } = target.dataset;
+      const row = opportunity(statusId);
+      if (!row) return;
+      const next = target.value;
+      target.value = row.status || 'pending';
+      if (next === 'applied') openFeedback(statusKind, row);
+      else void saveStatus(statusKind, row, next, target);
       return;
     }
     if (target.matches('[data-live-reminder-task-status]')) { state.reminderTaskStatus = target.value; renderReminders(); return; }
@@ -5583,19 +7800,19 @@
     }
     if (target.closest('#page-recruitment .filter-card')) {
       const selects = $$('#page-recruitment .filter-card select');
-      if (state.recruitSource === 'sma') {
-        state.smaBatch = selects[0]?.value === 'all' ? '' : (selects[0]?.value || '');
-        state.smaIndustry = selects[1]?.value === 'all' ? '' : (selects[1]?.value || '');
-        state.smaLocation = selects[2]?.value === 'all' ? '' : (selects[2]?.value || '');
-        state.smaPage = 1;
-        void renderSma();
-        return;
+      const view = recruitView();
+      const pick = (node) => (node?.value === 'all' ? '' : (node?.value || ''));
+      if (recruitIsSma()) {
+        view.batch = pick(selects[0]);
+        view.industry = pick(selects[1]);
+        view.location = pick(selects[2]);
+      } else {
+        view.filter = pick(selects[0]);
+        view.degree = pick(selects[1]);
+        view.link = pick(selects[2]);
       }
-      state.postingFilterStatus = selects[0]?.value === 'all' ? '' : (selects[0]?.value || '');
-      state.postingDegree = selects[1]?.value === 'all' ? '' : (selects[1]?.value || '');
-      state.postingHasLink = selects[2]?.value === 'all' ? '' : (selects[2]?.value || '');
-      state.postingPage = 1;
-      renderRecruitment();
+      state.recruit.page = 1;
+      void renderRecruitment();
     }
   });
 
@@ -5605,6 +7822,17 @@
     if (event.type === 'input' && event.isComposing) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
+    // 「添加微信群」弹窗里的群名搜索：只过滤弹窗内的列表，不走页面筛选
+    if (target.matches('[data-recruit-session-search]')) {
+      clearTimeout(searchTimer);
+      const value = target.value || '';
+      searchTimer = setTimeout(() => {
+        if (!state.recruit.adding) return;
+        state.recruit.adding.query = value;
+        void renderRecruitAddBody();
+      }, 120);
+      return;
+    }
     const isCompany = target.matches('#page-companies .search-control');
     // 卡片视图那条搜索框在 cards 面板里，用它的关键字，不动列表
     const companyInCards = isCompany && !!target.closest('[data-view-panel="cards"]');
@@ -5660,15 +7888,9 @@
         state.reminderAttemptKeyword = value;
         renderReminders();
       } else {
-        if (state.recruitSource === 'sma') {
-          state.smaKeyword = value;
-          state.smaPage = 1;
-          void renderSma();
-        } else {
-          state.postingKeyword = value;
-          state.postingPage = 1;
-          renderRecruitment();
-        }
+        recruitView().keyword = value;
+        state.recruit.page = 1;
+        void renderRecruitment();
       }
       restoreFocus();
       setTimeout(restoreFocus, 60);
@@ -5728,6 +7950,17 @@
 
   // 插件启停会改变后端提供的能力（例如成长领域推断），宿主刷新后需要重拉数据。
   window.workbenchLiveData = {
+    async indexedSearch(q) {
+      const records = [];
+      const encoded = encodeURIComponent(q);
+      const [jobs, mail] = await Promise.all([
+        pluginEnabled('recruitment') && api('/opportunity-search?q=' + encoded),
+        pluginEnabled('mail-workflow') && api('/inbox-index?plugin=1&q=' + encoded)
+      ]);
+      for (const row of jobs?.data || []) records.push({ type:row.kind === 'sma' ? '校招库' : '招聘', title:row.company || '招聘信息', meta:row.position || '', page:'recruitment', live:{ kind:'indexed', table:row.kind,id:String(row.id) } });
+      for (const row of mail?.data?.rows || []) records.push({ type:'邮件',title:row.subject || '（无主题）',meta:row.sender || '',page:'inbox',live:{kind:'mail',id:String(row.id)} });
+      return records;
+    },
     // 只重读快照并刷新成长页内容，不重建其他列表：
     // Top Todo 写入后用它刷新成就，避免整页滚动位置被重置。
     refresh: async () => { await load(); renderGrowth(); syncNotificationDot(); },
@@ -5766,6 +7999,10 @@
       const cold = p.coldMs == null ? '尚未启动' : p.coldMs + ' ms';
       const audit = p.audit.map(row => '<p>' + esc(timeText(row.at) + ' · ' + row.request + ' · ' + row.result) + '</p>').join('');
       const logs = p.logs.map(row => '<p>' + esc(timeText(row.at) + ' · ' + row.message) + '</p>').join('');
+      if (p.local) {
+        localDetailsDialog(p);
+        return;
+      }
       const permissions = p.managed ? p.approvals.map(row => settingsRow(esc(row.request),
         esc((row.fields || []).join(' / ')), btn('撤销', 'small ghost',
           `data-community-command="revoke" data-plugin-id="${esc(p.id)}" data-request="${esc(row.request)}"`))).join('') :
@@ -5775,7 +8012,8 @@
           ' · 本次会话异常停止 ' + p.crashes + ' 次</p><h4>已授予权限</h4>' + (permissions || '无') +
           '<h4>调用审计</h4>' + (audit || '暂无调用记录') + '<h4>插件日志</h4>' + (logs || '暂无日志') + '</div>' });
     },
-    confirmCommunityRemoval(name) {
+    confirmCommunityRemoval(name, plugin) {
+      if (plugin?.local) return confirmLocalUninstall(plugin);
       return new Promise((resolve) => {
         openDialog({ title: '卸载' + name + '？', desc: '将停用页面与任务。通知记录保留。', hideFooter: true,
           body: '<label><input type="checkbox" data-clear-private> 同时清除插件私有数据</label><div class="app-actions"><button class="btn" data-close>取消</button><button class="btn primary" data-remove-community>确认卸载</button></div>' });

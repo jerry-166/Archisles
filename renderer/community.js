@@ -72,6 +72,7 @@
   async function open(plugin, page, retry = false, recordId = null) {
     leave();
     go(hostId);
+    document.title = page.title + ' · ' + plugin.name + ' — Archisles';
     const view = { plugin, page, recordId };
     header(view, { actions: [] });
     active = view;

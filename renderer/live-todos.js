@@ -215,7 +215,7 @@
     const items = todo.items || [];
     const done = items.filter((item) => item.done).length;
     const percent = items.length ? Math.round((done / items.length) * 100) : 0;
-    const fromJournal = todo.source_daily_entry_id ? `<span class="link-note" data-journal-jump="${todo.id}" title="跳到这条事项的来源手账">来自手账</span>` : '';
+    const fromJournal = todo.origin ? `<button class="btn small ghost" data-task-source="${esc(todo.origin.kind)}" data-origin-id="${esc(todo.origin.source_id)}">查看来源 ↗</button>` : todo.source_daily_entry_id ? `<span class="link-note" data-journal-jump="${todo.id}" title="跳到这条事项的来源手账">来自手账</span>` : '';
     return `<article class="card" data-todo-id="${todo.id}">
       <div class="todo-summary">
         <button class="todo-drag-handle" draggable="true" title="拖动调整顺序，也可拖到其他优先级" aria-label="拖动调整事项顺序"><span aria-hidden="true">⠿</span></button>
@@ -567,7 +567,7 @@
     const picks = todayPicks();
     card.insertAdjacentHTML('beforeend', picks.length
       ? picks.map(todayTodoRow).join('')
-      : '<p class="card-pad muted tiny">没有进行中的重点事项。</p>');
+      : $('#today-todo-empty').innerHTML);
   }
 
   /** 从今日页点进某条事项：切到 Top Todo 后高亮并滚到这条，避免落在长列表里找不到。 */
@@ -952,15 +952,24 @@
       date.setDate(monday.getDate() + i);
       days.push({ date: dayKey(date), label: `周${WEEKDAYS[date.getDay()]} ${pad(date.getMonth() + 1)}/${pad(date.getDate())}` });
     }
-    const rows = days.map(({ date, label }) => {
-      const day = dayByDate(date);
-      const count = day ? day.entries.length : 0;
-      const upgraded = day ? day.entries.filter((entry) => upgradedByEntry().has(String(entry.id))).length : 0;
-      return `<div class="list-row"><span class="date-cell">${label}</span><div class="row-main"><div class="row-title"><span>${count ? `${count} 张便签` : '这一天还没有便签'}</span>${upgraded ? tag(`${upgraded} 条已升级`, 'blue') : ''}</div></div>${btn('去这一天', 'small ghost', `data-journal-week-day="${date}"`)}</div>`;
-    }).join('');
+    const links = upgradedByEntry();
+    const week = days.map(({ date, label }) => {
+      const entries = dayByDate(date)?.entries || [];
+      return { date, label, count: entries.length, upgrades: entries.filter(entry => links.has(String(entry.id))).length };
+    });
+    const total = week.reduce((sum, item) => sum + item.count, 0);
+    const upgrades = week.reduce((sum, item) => sum + item.upgrades, 0);
+    const max = Math.max(1, ...week.map(item => item.count));
+    const bars = week.map(({ date, label, count, upgrades }) => `
+      <button data-journal-week-day="${date}" aria-label="${label}，${count} 张便签，${upgrades} 条已升级" title="查看 ${date} · ${upgrades} 条已升级" aria-current="${state.selectedDate === date}">
+        <strong>${count || '·'}</strong><i style="height:${Math.round(count / max * 68) + 3}px"></i>
+        <span>${label.slice(0, 2)}</span><small>${label.slice(3)}</small>
+      </button>`).join('');
     openDialog({
-      title: '本周手账周报', desc: `${weekKey} 起 · 和月历同一份数据`, confirm: '保存周总结',
-      body: `<div class="list-card">${rows}</div>
+      title: '手账周报', desc: `${weekKey}  —  ${week[6].date}`, confirm: '保存周总结',
+      body: `<section class="week-scene">
+        <div><b>${total}</b> 张便签</div><span>记录了 ${week.filter(item => item.count).length} 天　·　${upgrades} 条升级为事项</span>
+      </section><div class="week-chart">${bars}</div>
         <label class="form-field full" style="margin-top:12px"><span>这一周的一句话总结</span><input data-live-week value="${esc(state.weekNotes[weekKey] || '')}" placeholder="例如：技术工程复习收尾"></label>`,
       onConfirm: (dialog) => runOps([{ op: 'daily.weekNote', payload: { weekKey, note: $('[data-live-week]', dialog).value } }], '已保存周总结')
     });
@@ -1021,9 +1030,9 @@
 
   async function start() {
     await load();
-    if (!state.todos.length && !state.days.length) {
+    if (!state.todos.length && !state.days.length && state.errors.length) {
       const content = $('#page-today .app-content');
-      if (content && state.errors.length) {
+      if (content) {
         const notice = document.createElement('div');
         notice.className = 'dialog-notice';
         notice.style.marginBottom = '12px';
@@ -1039,6 +1048,8 @@
 
   // 插件启停会改变后端提供的能力（例如成长领域推断），宿主刷新后需要重拉数据。
   window.workbenchLiveTodos = {
+    selected: () => ({ date: state.selectedDate, month: state.month }),
+    restore: ({ date, month }) => { state.selectedDate = date; state.month = month; renderJournal(); },
     reload,
     searchRecords: () => (state.days || []).flatMap((day) => (day.entries || []).map((entry) => ({
       type: '手账', title: entry.content, meta: day.date, page: 'daily',

@@ -2,6 +2,9 @@
   "id": "recruitment", "name": "招聘机会", "version": "1.0.0", "apiVersion": 1,
   "runtime": "runtime.js", "ui": "ui.js",
   "pages": [{ "id": "opportunities", "title": "招聘机会与校招库", "icon": "▦" }],
-  "commands": ["postings.import", "postings.status", "postings.recover", "postings.settings", "postings.open", "sma.sync", "sma.cancel"],
+  "commands": ["postings.import", "postings.status", "postings.recover", "postings.settings", "postings.open", "sma.sync", "sma.cancel",
+    "sources.list", "sources.add", "sources.update", "sources.remove",
+    "wechat.config", "wechat.status", "wechat.sessions", "wechat.messages", "wechat.sync", "wechat.cancel",
+    "candidates.list", "candidates.resolve"],
   "config": {}
 }

@@ -4,13 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; frame-src plugin:; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
-<title>行动工作台 v0.3.3-rc.1</title>
+<title>Archisles · 个人行动工作台</title>
+<link rel="icon" href="../assets/archisles/icons/favicon.ico">
+<link rel="stylesheet" href="../assets/archisles/palette.css">
 <link rel="stylesheet" href="prototype.css">
 <link rel="stylesheet" href="app-mode.css">
 <link rel="stylesheet" href="long-list.css">
 <link rel="stylesheet" href="community.css">
+<link rel="stylesheet" href="brand.css">
 </head>
 <body>
+<template id="today-todo-empty">
+  <div class="card-pad island-empty">
+    <img src="../assets/archisles/art/stars.png" alt="">
+    <span>还没有进行中的 Top Todo</span>
+    <button class="btn small" data-goto="todos">记下一件事</button>
+  </div>
+</template>
 <main class="doc-main" id="document"></main>
 <dialog class="prototype-dialog" id="prototype-dialog" aria-labelledby="dialog-title">
     <div class="dialog-shell">

@@ -386,3 +386,37 @@
   max-height: none;
 }
 
+/* 招聘页：一个来源一个页签（校招库 + 各微信群），页签多时横向滚动，右侧放同步/添加操作 */
+#page-recruitment .tabs {
+  gap: 14px;
+  overflow-x: auto;
+  flex-wrap: nowrap;
+  scrollbar-width: thin;
+}
+#page-recruitment .tabs .tab { white-space: nowrap; flex: none; }
+#page-recruitment .tabs .tab span { font-size: 8px; color: var(--muted); margin-left: 2px; }
+#page-recruitment .tabs .btn { flex: none; white-space: nowrap; }
+#page-recruitment .tabs .filter-count { flex: none; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+
+/* 抽取置信度色点：绿 ≥ 85%，黄 ≥ 70%，红 < 70%（低置信度会先进待确认队列） */
+.confidence-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 5px;
+  flex: none;
+  vertical-align: middle;
+  background: var(--faint);
+}
+.confidence-dot.is-green { background: var(--green, #3d8f5f); }
+.confidence-dot.is-yellow { background: var(--amber, #c58a1a); }
+.confidence-dot.is-red { background: #c9564b; }
+
+.recruit-candidate { padding: 2px 0; }
+.recruit-candidate .row-title { flex-wrap: wrap; gap: 4px 8px; }
+.recruit-candidate .form-field input { width: 100%; }
+#recruit-add-body .dialog-notice { font-size: 10px; line-height: 1.6; }
+#recruit-add-body .list-row { border-bottom: 1px solid var(--line-soft); }
+#recruit-add-body .list-row:last-child { border-bottom: 0; }
+

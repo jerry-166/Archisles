@@ -154,6 +154,162 @@ export function createDashboardReader(db) {
     return [...grouped.values()].filter((group) => group.length > 1);
   };
 
+  /* ------------------------------ 招聘来源（多来源，SQL 分页） ------------------------------ */
+
+  /** 来源列表：校招库 + 每个微信群一行，读 recruitment_sources；旧库还没有这张表时退回两条虚拟来源。 */
+  const recruitmentSourcesList = () => {
+    const smaTable = tableExists('sma_postings');
+    const smaTotal = smaTable ? db.prepare('SELECT COUNT(*) AS n FROM sma_postings').get().n : 0;
+    const smaPending = smaTable ? db.prepare("SELECT COUNT(*) AS n FROM sma_postings WHERE COALESCE(status,'pending')='pending'").get().n : 0;
+    const hasJob = tableExists('job_postings');
+    const jobColumns = hasJob ? new Set(db.prepare('PRAGMA table_info(job_postings)').all().map((row) => row.name)) : new Set();
+    const hasSource = jobColumns.has('source_id');
+    const hasCandidates = tableExists('recruitment_candidates');
+    const countJob = (id, extra = '') => {
+      if (!hasJob) return 0;
+      if (!hasSource) return db.prepare(`SELECT COUNT(*) AS n FROM job_postings${extra ? ` WHERE ${extra}` : ''}`).get().n;
+      return db.prepare(`SELECT COUNT(*) AS n FROM job_postings WHERE source_id=?${extra ? ` AND ${extra}` : ''}`).get(id).n;
+    };
+    const confirmCount = (id) => (hasCandidates
+      ? db.prepare("SELECT COUNT(*) AS n FROM recruitment_candidates WHERE source_id=? AND status='pending'").get(id).n : 0);
+    const virtualLegacy = (count) => ({
+      id: 'wechat:legacy', name: '微信群 · 历史导入', kind: 'group', adapter: 'wechat-legacy', config: { legacy: true },
+      schema: {}, schedule: '', cursor: null, last_sync_at: null, last_job: null, enabled: true,
+      count, pending_count: countJob('wechat:legacy', "COALESCE(status,'pending')='pending'"), confirm_count: 0,
+      created_at: null, updated_at: null,
+    });
+    const virtualSma = () => ({
+      id: 'sma', name: '校招库', kind: 'site', adapter: 'sma', config: {}, schema: {}, schedule: '', cursor: null,
+      last_sync_at: null, last_job: null, enabled: true, count: smaTotal, pending_count: smaPending, confirm_count: 0,
+      created_at: null, updated_at: null,
+    });
+    const rows = tableExists('recruitment_sources') ? db.prepare('SELECT * FROM recruitment_sources').all() : [];
+    if (!rows.length) {
+      const list = [virtualSma()];
+      const legacyCount = countJob('wechat:legacy');
+      if (legacyCount) list.push(virtualLegacy(legacyCount));
+      return list;
+    }
+    const list = rows.map((row) => {
+      const isSma = row.id === 'sma';
+      return {
+        id: row.id, name: row.name, kind: row.kind, adapter: row.adapter,
+        config: parseJson(row.config_json) || {}, schema: parseJson(row.schema_json) || {},
+        schedule: row.schedule || '', cursor: parseJson(row.cursor_json), last_sync_at: row.last_sync_at || null,
+        last_job: parseJson(row.last_job_json), enabled: !!row.enabled,
+        created_at: row.created_at, updated_at: row.updated_at,
+        count: isSma ? smaTotal : countJob(row.id),
+        pending_count: isSma ? smaPending : countJob(row.id, "COALESCE(status,'pending')='pending'"),
+        confirm_count: isSma ? 0 : confirmCount(row.id),
+      };
+    });
+    if (hasSource && !list.some((item) => item.id === 'wechat:legacy')) {
+      const legacyCount = countJob('wechat:legacy');
+      if (legacyCount) list.push(virtualLegacy(legacyCount));
+    }
+    const priority = (item) => (item.id === 'sma' ? 0 : item.id === 'wechat:legacy' ? 1 : 2);
+    return list.sort((a, b) => priority(a) - priority(b)
+      || String(a.created_at || '').localeCompare(String(b.created_at || '')) || a.id.localeCompare(b.id));
+  };
+
+  /** 微信群/历史导入（job_postings）：筛选、排序、分页全在 SQL 里做，渲染进程只拿一页与 facets。 */
+  const jobPostingQuery = (sourceId, { status, filter, degree, link, keyword, from, to, page, size } = {}) => {
+    const emptyFacets = { status: {}, filter: {}, degree: {}, link: { yes: 0, no: 0 }, days: {} };
+    const empty = { source: sourceId, rows: [], total: 0, page: 1, pages: 1, size: 30, facets: emptyFacets };
+    if (!tableExists('job_postings')) return empty;
+    const columns = new Set(db.prepare('PRAGMA table_info(job_postings)').all().map((row) => row.name));
+    const hasSource = columns.has('source_id');
+    if (!hasSource && sourceId !== 'wechat:legacy' && sourceId !== 'postings') return empty;
+    const base = [];
+    const baseParams = [];
+    if (hasSource) { base.push('source_id = ?'); baseParams.push(sourceId); }
+    const keywordText = String(keyword || '').trim();
+    if (keywordText) {
+      base.push("(company LIKE ? OR position LIKE ? OR COALESCE(location,'') LIKE ? OR COALESCE(raw_snippet,'') LIKE ?)");
+      for (let index = 0; index < 4; index += 1) baseParams.push(`%${keywordText}%`);
+    }
+    const where = [...base];
+    const params = [...baseParams];
+    if (status) { where.push("COALESCE(status,'pending') = ?"); params.push(status); }
+    if (filter) { where.push("COALESCE(filter_status,'') = ?"); params.push(filter); }
+    if (degree) { where.push("COALESCE(degree_min,'') = ?"); params.push(degree); }
+    if (link === 'yes') where.push("COALESCE(TRIM(apply_url),'') <> ''");
+    if (link === 'no') where.push("COALESCE(TRIM(apply_url),'') = ''");
+    const timeExpr = columns.has('msg_time') && columns.has('created_at')
+      ? "substr(COALESCE(msg_time, created_at,''),1,10)"
+      : columns.has('msg_time') ? "substr(COALESCE(msg_time,''),1,10)" : "''";
+    if (from) { where.push(`${timeExpr} >= ?`); params.push(from); }
+    if (to) { where.push(`${timeExpr} <= ?`); params.push(to); }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = db.prepare(`SELECT COUNT(*) AS n FROM job_postings ${clause}`).get(...params).n;
+    const pageSize = clampLimit(size, 30, 100);
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const current = Math.min(Math.max(1, Number(page) || 1), pages);
+    const wanted = ['id', 'message_id', 'company', 'position', 'degree_min', 'major_requirement', 'info_session_time',
+      'location', 'apply_url', 'raw_snippet', 'image_url', 'filter_status', 'filter_reason', 'status', 'user_overridden',
+      'msg_time', 'sender', 'created_at', 'updated_at', 'confidence', 'extras_json', 'source_id', 'server_id'];
+    const select = wanted.filter((name) => columns.has(name)).join(', ') || '*';
+    const order = columns.has('msg_time') && columns.has('created_at')
+      ? "COALESCE(msg_time, created_at,'') DESC, id DESC" : 'id DESC';
+    const rows = db.prepare(`SELECT ${select} FROM job_postings ${clause} ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, (current - 1) * pageSize)
+      .map((row) => ({ ...row, extras: parseJson(row.extras_json) || null }));
+    const baseClause = base.length ? `WHERE ${base.join(' AND ')}` : '';
+    const facetWhere = (extra) => `${baseClause}${base.length ? ' AND ' : 'WHERE '}${extra}`;
+    const statusCounts = Object.fromEntries(db.prepare(`SELECT COALESCE(status,'pending') AS s, COUNT(*) AS n FROM job_postings ${baseClause} GROUP BY s`)
+      .all(...baseParams).map((row) => [row.s, row.n]));
+    const filterCounts = Object.fromEntries(db.prepare(`SELECT COALESCE(filter_status,'') AS v, COUNT(*) AS n FROM job_postings ${baseClause} GROUP BY v`)
+      .all(...baseParams).map((row) => [row.v, row.n]));
+    const degreeCounts = Object.fromEntries(db.prepare(`SELECT COALESCE(degree_min,'') AS v, COUNT(*) AS n FROM job_postings ${facetWhere("COALESCE(degree_min,'') <> ''")} GROUP BY v`)
+      .all(...baseParams).map((row) => [row.v, row.n]));
+    const linkRow = db.prepare(`SELECT SUM(CASE WHEN COALESCE(TRIM(apply_url),'') <> '' THEN 1 ELSE 0 END) AS yes, COUNT(*) AS total FROM job_postings ${baseClause}`)
+      .get(...baseParams) || {};
+    const days = Object.fromEntries(db.prepare(`SELECT ${timeExpr} AS d, COUNT(*) AS n FROM job_postings ${facetWhere(`${timeExpr} <> ''`)} GROUP BY d ORDER BY d LIMIT 400`)
+      .all(...baseParams).map((row) => [row.d, row.n]));
+    const yes = Number(linkRow.yes) || 0;
+    return {
+      source: sourceId, rows, total, page: current, pages, size: pageSize,
+      facets: { status: statusCounts, filter: filterCounts, degree: degreeCounts,
+        link: { yes, no: (Number(linkRow.total) || 0) - yes }, days },
+    };
+  };
+
+  /** 校招库（sma_postings）：一万四千多条，不能整表塞给渲染进程，按条件在库里筛、分页、聚合 facets。 */
+  const smaPostingQuery = ({ status, batch, industry, location, keyword, from, to, page, size } = {}) => {
+    if (!tableExists('sma_postings')) return { source: 'sma', rows: [], total: 0, page: 1, pages: 1, size: 30, facets: { status: {}, batch: [], industry: [], location: [], days: {} } };
+    const keywordText = String(keyword || '').trim();
+    const base = [];
+    const baseParams = [];
+    if (keywordText) {
+      base.push('(company LIKE ? OR positions LIKE ? OR location LIKE ? OR evaluation LIKE ? OR batch LIKE ?)');
+      for (let index = 0; index < 5; index += 1) baseParams.push(`%${keywordText}%`);
+    }
+    const where = [...base];
+    const params = [...baseParams];
+    if (status) { where.push("COALESCE(status,'pending') = ?"); params.push(status); }
+    if (batch) { where.push('batch = ?'); params.push(batch); }
+    if (industry) { where.push('industry = ?'); params.push(industry); }
+    if (location) { where.push('location = ?'); params.push(location); }
+    if (from) { where.push("COALESCE(full_date,'') >= ?"); params.push(from); }
+    if (to) { where.push("COALESCE(full_date,'') <= ?"); params.push(to); }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = db.prepare(`SELECT COUNT(*) AS n FROM sma_postings ${clause}`).get(...params).n;
+    const pageSize = clampLimit(size, 30, 100);
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const current = Math.min(Math.max(1, Number(page) || 1), pages);
+    const rows = db.prepare(`SELECT id, rid, full_date, company, batch, industry, nature, location, positions, update_tag, source_link, app_link, evaluation, is_key, status
+      FROM sma_postings ${clause} ORDER BY COALESCE(full_date,'') DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...params, pageSize, (current - 1) * pageSize);
+    const baseClause = base.length ? `WHERE ${base.join(' AND ')}` : '';
+    const statusCounts = Object.fromEntries(db.prepare(`SELECT COALESCE(status,'pending') AS s, COUNT(*) AS n FROM sma_postings ${baseClause} GROUP BY s`).all(...baseParams).map((row) => [row.s, row.n]));
+    const facet = (column, limit) => db.prepare(`SELECT ${column} AS v, COUNT(*) AS n FROM sma_postings ${baseClause}${base.length ? ' AND' : ' WHERE'} COALESCE(${column},'') <> '' GROUP BY v ORDER BY n DESC LIMIT ?`).all(...baseParams, limit);
+    const days = Object.fromEntries(db.prepare(`SELECT substr(COALESCE(full_date,''),1,10) AS d, COUNT(*) AS n FROM sma_postings ${baseClause}${base.length ? ' AND' : ' WHERE'} COALESCE(full_date,'') <> '' GROUP BY d ORDER BY d LIMIT 400`).all(...baseParams).map((row) => [row.d, row.n]));
+    return {
+      source: 'sma', rows, total, page: current, pages, size: pageSize,
+      facets: { status: statusCounts, batch: facet('batch', 40), industry: facet('industry', 30), location: facet('location', 60), days },
+    };
+  };
+
   return {
     /** 收件箱只用 pending 与 jobs；客户端本轮不跑邮件同步，所以 jobs 恒为空。 */
     mail() {
@@ -161,13 +317,13 @@ export function createDashboardReader(db) {
         .all().map((row) => ({ ...row, candidate: parseJson(row.candidate) }));
       return { pending, jobs: [] };
     },
-    messages({ state, limit } = {}) {
+    messages({ state, limit, offset } = {}) {
       let sql = 'SELECT m.id, m.received_at, m.sender, m.subject, m.state, m.reason, m.application_id, m.company_id, m.candidate, c.name AS company'
         + ' FROM mail_messages m LEFT JOIN companies c ON c.id = m.company_id';
       const params = [];
       if (state) { sql += ' WHERE m.state=?'; params.push(String(state)); }
-      sql += ' ORDER BY m.received_at DESC, m.rowid DESC LIMIT ?';
-      params.push(clampLimit(limit, 200, 500));
+      sql += ' ORDER BY m.received_at DESC, m.rowid DESC LIMIT ? OFFSET ?';
+      params.push(clampLimit(limit, 200, 500), Math.max(0, Number.parseInt(offset, 10) || 0));
       const rows = db.prepare(sql).all(...params).map(({ candidate, ...rest }) => ({ ...rest, candidate: parseJson(candidate) }));
       return { rows };
     },
@@ -193,12 +349,19 @@ export function createDashboardReader(db) {
       const params = [];
       if (type) { sql += ' AND event_type = ?'; params.push(type); }
       if (status) { sql += ' AND status = ?'; params.push(status); }
+      const stages = tableExists('growth_stages')
+        ? new Map(db.prepare('SELECT event_id,stage FROM growth_stages').all().map(row => [row.event_id, row.stage])) : new Map();
       return hydrateEvents(db, db.prepare(sql).all(...params))
+        .map(row => ({ ...row, confirmedStage: stages.get(row.id) || '' }))
         .filter((event) => (!from || Date.parse(eventActionTime(event)) >= Date.parse(from)) && (!to || Date.parse(eventActionTime(event)) <= Date.parse(to)))
         .sort((a, b) => (Date.parse(eventActionTime(a)) || Infinity) - (Date.parse(eventActionTime(b)) || Infinity));
     },
     companies() {
       const rows = db.prepare("SELECT * FROM companies ORDER BY COALESCE(first_contact_at,'') DESC").all();
+      if (tableExists('career_archive')) {
+        const ids = new Set(db.prepare('SELECT company_id FROM career_archive').all().map(row => row.company_id));
+        for (const company of rows) company.archived = ids.has(company.id);
+      }
       // 别名是公司档案自己的事实（邮件抽取也用它），一次查全再分组，避免 N+1。
       if (!tableExists('mail_company_aliases')) return rows.map((row) => ({ ...row, aliases: [] }));
       const byCompany = new Map();
@@ -212,6 +375,8 @@ export function createDashboardReader(db) {
     company(id) {
       const company = db.prepare('SELECT * FROM companies WHERE id=?').get(String(id));
       if (!company) throw notFound('公司不存在');
+      company.marks = tableExists('career_marks') ? db.prepare('SELECT * FROM career_marks WHERE company_id=? ORDER BY marked_at DESC').all(company.id) : [];
+      company.positions = tableExists('mail_applications') ? db.prepare('SELECT position,batch FROM mail_applications WHERE company_id=?').all(company.id) : [];
       company.events = hydrateEvents(db, db.prepare('SELECT * FROM events WHERE company_id=? ORDER BY start_time').all(company.id));
       company.aliases = tableExists('mail_company_aliases')
         ? db.prepare('SELECT alias_key FROM mail_company_aliases WHERE company_id=? ORDER BY alias_key').all(company.id).map((row) => row.alias_key)
@@ -293,42 +458,83 @@ export function createDashboardReader(db) {
       sql += ' ORDER BY COALESCE(info_session_time, msg_time, created_at) DESC';
       return db.prepare(sql).all(...params);
     },
+    recruitmentSources() {
+      return recruitmentSourcesList();
+    },
     /**
-     * 校招库（sma_postings）：一万四千多条，不能整表塞给渲染进程。
-     * 这里按条件在库里筛、分页，顺带把各维度的计数算好，页面直接用。
+     * 招聘页统一列表接口（查询下推 SQL）：来源 → 校招库走 sma_postings，微信群/历史导入走 job_postings，
+     * 同一次请求返回当前页 + total + facets（含按天分布，日期选择器用）。
      */
-    smaPostings({ status, batch, industry, location, keyword, from, to, page, size } = {}) {
-      if (!tableExists('sma_postings')) return { rows: [], total: 0, page: 1, pages: 1, size: 30, facets: { status: {}, batch: [], industry: [], location: [] } };
-      const keywordText = String(keyword || '').trim();
-      const base = [];
-      const baseParams = [];
-      if (keywordText) {
-        base.push('(company LIKE ? OR positions LIKE ? OR location LIKE ? OR evaluation LIKE ? OR batch LIKE ?)');
-        for (let index = 0; index < 5; index += 1) baseParams.push(`%${keywordText}%`);
+    recruitmentComparison({ source, page } = {}) {
+      if (!recruitmentSourcesList().some(item => item.id === source && item.adapter === 'wechat-group')) {
+        throw new Error('请选择一个已接入的微信群');
       }
-      const where = [...base];
-      const params = [...baseParams];
-      if (status) { where.push("COALESCE(status,'pending') = ?"); params.push(status); }
-      if (batch) { where.push('batch = ?'); params.push(batch); }
-      if (industry) { where.push('industry = ?'); params.push(industry); }
-      if (location) { where.push('location = ?'); params.push(location); }
-      if (from) { where.push('COALESCE(full_date,\'\') >= ?'); params.push(from); }
-      if (to) { where.push('COALESCE(full_date,\'\') <= ?'); params.push(to); }
-      const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-      const total = db.prepare(`SELECT COUNT(*) AS n FROM sma_postings ${clause}`).get(...params).n;
-      const pageSize = clampLimit(size, 30, 100);
-      const pages = Math.max(1, Math.ceil(total / pageSize));
-      const current = Math.min(Math.max(1, Number(page) || 1), pages);
-      const rows = db.prepare(`SELECT id, rid, full_date, company, batch, industry, nature, location, positions, update_tag, source_link, app_link, evaluation, is_key, status
-        FROM sma_postings ${clause} ORDER BY COALESCE(full_date,'') DESC, id DESC LIMIT ? OFFSET ?`)
-        .all(...params, pageSize, (current - 1) * pageSize);
-      const baseClause = base.length ? `WHERE ${base.join(' AND ')}` : '';
-      const statusCounts = Object.fromEntries(db.prepare(`SELECT COALESCE(status,'pending') AS s, COUNT(*) AS n FROM sma_postings ${baseClause} GROUP BY s`).all(...baseParams).map((row) => [row.s, row.n]));
-      const facet = (column, limit) => db.prepare(`SELECT ${column} AS v, COUNT(*) AS n FROM sma_postings ${baseClause}${base.length ? ' AND' : ' WHERE'} COALESCE(${column},'') <> '' GROUP BY v ORDER BY n DESC LIMIT ?`).all(...baseParams, limit);
-      return {
-        rows, total, page: current, pages, size: pageSize,
-        facets: { status: statusCounts, batch: facet('batch', 40), industry: facet('industry', 30), location: facet('location', 60) }
+      const fetch = id => db.prepare(`SELECT message_id, server_id, company, position, location, apply_url, raw_snippet
+        FROM job_postings WHERE source_id=? ORDER BY id DESC`).all(id);
+      const left = fetch('wechat:legacy');
+      const right = fetch(source);
+      const clean = value => String(value || '').normalize('NFKC').trim();
+      const index = (list, key) => {
+        const map = new Map();
+        for (const row of list) {
+          const value = key(row);
+          if (value) map.set(value, map.has(value) ? null : row);
+        }
+        return map;
       };
+      const used = new Set();
+      const pairs = new Map();
+      for (const key of [row => clean(row.server_id || row.message_id), row => clean(row.raw_snippet)]) {
+        const a = index(left, key);
+        const b = index(right, key);
+        for (const [value, row] of a) {
+          const other = b.get(value);
+          if (row && other && !pairs.has(row) && !used.has(other)) {
+            pairs.set(row, other);
+            used.add(other);
+          }
+        }
+      }
+      const fields = ['company', 'position', 'location', 'apply_url'];
+      const rows = left.map(a => {
+        const b = pairs.get(a);
+        const diff = b ? fields.filter(key => clean(a[key]) !== clean(b[key])) : [];
+        return { a, b, diff };
+      });
+      for (const b of right) if (!used.has(b)) rows.push({ b, diff: [] });
+      const rank = row => row.diff.length ? 0 : !row.a || !row.b ? 1 : 2;
+      rows.sort((a, b) => rank(a) - rank(b));
+      const current = Math.max(1, Math.min(Number.parseInt(page, 10) || 1, Math.ceil(rows.length / 20)));
+      return { total: rows.length, paired: pairs.size, changed: rows.filter(row => row.diff.length).length,
+        page: current, rows: rows.slice((current - 1) * 20, current * 20) };
+    },
+    recruitmentPostings(query = {}) {
+      const source = String(query.source || '').trim() || (recruitmentSourcesList()[0]?.id || 'sma');
+      if (source === 'sma') return smaPostingQuery(query);
+      return jobPostingQuery(source, query);
+    },
+    opportunitySearch({ q }) {
+      const rows = [];
+      if (!String(q || '').trim()) return rows;
+      for (const kind of ['posting','sma']) {
+        const table = kind === 'sma' ? 'sma_postings' : 'job_postings';
+        if (!tableExists(table)) continue;
+        const field = kind === 'sma' ? 'positions' : 'position';
+        const sql = "SELECT id,company," + field + " AS position FROM " + table +
+          " WHERE instr(lower(COALESCE(company,'')||' '||COALESCE(" + field + ",'')),lower(?))>0 ORDER BY id DESC LIMIT 8";
+        for (const row of db.prepare(sql).all(String(q).slice(0,200))) rows.push({ ...row,kind });
+      }
+      return rows;
+    },
+    analysisReference({sourceId, serverId}) {
+      return db.prepare('SELECT company,position,location,apply_url FROM job_postings WHERE source_id=? AND server_id=? ORDER BY id').all(sourceId,serverId);
+    },
+    opportunity({ kind, id }) {
+      const table = kind === 'sma' ? 'sma_postings' : 'job_postings';
+      return tableExists(table) ? db.prepare('SELECT * FROM '+table+' WHERE id=?').get(Number(id)) || null : null;
+    },
+    smaPostings(query = {}) {
+      return smaPostingQuery(query);
     },
 
     reminderRules() {
@@ -367,7 +573,9 @@ export function createDashboardReader(db) {
         }
       }
       const focus = new Map(tableExists('growth_focus') ? db.prepare('SELECT * FROM growth_focus').all().map((row) => [row.todo_id, row.area]) : []);
+      const sources = tableExists('task_sources') ? new Map(db.prepare('SELECT * FROM task_sources').all().map(row => [row.todo_id, row])) : new Map();
       for (const todo of todos) {
+        if (sources.has(todo.id)) todo.origin = sources.get(todo.id);
         todo.items = byTodo.get(todo.id) || [];
         // 成长领域只在用户显式指定时返回；不再按名字猜（推断命中率极低，标签只会变成噪音）。
         const area = focus.get(todo.id) || '';
@@ -440,8 +648,14 @@ const ROUTES = [
   [/^\/companies-merge\/group$/, (reader, query) => reader.companyMergeGroup(query)],
   [/^\/companies-merge\/name-check$/, (reader, query) => reader.companyNameCheck(query)],
   [/^\/companies\/([^/]+)$/, (reader, query, match) => reader.company(decodeURIComponent(match[1]))],
+  [/^\/analysis-reference$/, (reader, query) => reader.analysisReference(query)],
+  [/^\/opportunity-search$/, (reader, query) => reader.opportunitySearch(query)],
+  [/^\/opportunity$/, (reader, query) => reader.opportunity(query)],
   [/^\/postings$/, (reader, query) => reader.postings(query)],
   [/^\/sma-postings$/, (reader, query) => reader.smaPostings(query)],
+  [/^\/recruitment\/sources$/, (reader) => reader.recruitmentSources()],
+  [/^\/recruitment\/comparison$/, (reader, query) => reader.recruitmentComparison(query)],
+  [/^\/recruitment\/postings$/, (reader, query) => reader.recruitmentPostings(query)],
   [/^\/reminder-rules$/, (reader) => reader.reminderRules()],
   [/^\/materials$/, (reader) => reader.materials()],
   [/^\/growth\/facts$/, (reader, query) => reader.growthFacts(query)],

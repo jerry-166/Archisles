@@ -1,5 +1,24 @@
-import { mkdir } from 'node:fs/promises';
+import { copyFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Windows 会优先从同一 AppUserModelID 的旧快捷方式获取任务栏图标。
+export async function refreshLegacyIcons({ app, shell, appId }) {
+  const directory = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+  const names = app.isPackaged ? ['行动工作台.lnk'] : ['行动工作台（开发）.lnk', 'Electron.lnk'];
+  const source = fileURLToPath(new URL('../assets/archisles/icons/archisles.ico', import.meta.url));
+  const icon = app.isPackaged ? path.join(app.getPath('userData'), 'archisles-kit03.ico') : source;
+  for (const name of names) {
+    const shortcut = path.join(directory, name);
+    let link;
+    try { link = shell.readShortcutLink(shortcut); } catch { continue; }
+    if (link.appUserModelId !== appId || link.icon) continue;
+    const expected = app.isPackaged ? 'actionworkbench.exe' : 'electron.exe';
+    if (path.basename(link.target).toLowerCase() !== expected) continue;
+    if (app.isPackaged) await copyFile(source, icon);
+    shell.writeShortcutLink(shortcut, 'update', { icon, iconIndex: 0 });
+  }
+}
 
 export function createDesktopNotifications({ app, shell, Notification, appId, testing = false, timeoutMs = 8000 }) {
   const active = new Set();
@@ -9,15 +28,26 @@ export function createDesktopNotifications({ app, shell, Notification, appId, te
     if (testing || prepared || process.platform !== 'win32' || !Notification.isSupported()) return;
     const directory = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs');
     await mkdir(directory, { recursive: true });
-    const shortcut = path.join(directory, app.isPackaged ? '行动工作台.lnk' : '行动工作台（开发）.lnk');
+    const shortcut = path.join(directory, app.isPackaged ? 'Archisles.lnk' : 'Archisles（开发）.lnk');
     let existing;
     try { existing = shell.readShortcutLink(shortcut); } catch {}
-    if (existing && existing.appUserModelId !== appId) throw new Error('通知快捷方式与其他应用冲突，未覆盖原快捷方式');
+    const installerLink = app.isPackaged && !existing?.appUserModelId && !existing?.args &&
+      existing?.target?.toLowerCase() === process.execPath.toLowerCase();
+    if (existing && !installerLink && existing.appUserModelId !== appId) throw new Error('通知快捷方式与其他应用冲突，未覆盖原快捷方式');
     // Electron 的后台注册会采用已有快捷方式的 CLSID。升级时沿用它，避免写入与后台注册竞争。
+    if (!existing?.toastActivatorClsid) {
+      const legacy = path.join(directory, app.isPackaged ? '行动工作台.lnk' : '行动工作台（开发）.lnk');
+      try {
+        const previous = shell.readShortcutLink(legacy);
+        if (previous.appUserModelId === appId) existing = previous;
+      } catch {}
+    }
     const activatorClsid = existing?.toastActivatorClsid || app.toastActivatorCLSID;
     app.setToastActivatorCLSID(activatorClsid);
     const details = { target: process.execPath, args: app.isPackaged ? '' : `"${app.getAppPath()}"`,
-      cwd: app.isPackaged ? path.dirname(process.execPath) : app.getAppPath(), description: '每日手账与重点事项',
+      icon: app.isPackaged ? process.execPath : path.join(app.getAppPath(), 'assets/archisles/icons/archisles.ico'),
+      iconIndex: 0,
+      cwd: app.isPackaged ? path.dirname(process.execPath) : app.getAppPath(), description: 'Archisles · 个人行动工作台',
       appUserModelId: appId, toastActivatorClsid: activatorClsid };
     if (!shell.writeShortcutLink(shortcut, details)) throw new Error('无法注册 Windows 通知入口，请检查开始菜单目录的写入权限');
     prepared = true;
@@ -30,7 +60,7 @@ export function createDesktopNotifications({ app, shell, Notification, appId, te
     catch (error) { return { status: 'failed', message: error.message }; }
     return new Promise((resolve) => {
       let settled = false;
-      const notification = new Notification({ title, body, silent: true });
+      const notification = new Notification({ title, body, silent: true, icon: fileURLToPath(new URL('../assets/archisles/icons/app-256.png', import.meta.url)) });
       active.add(notification);
       if (active.size > 30) active.delete(active.values().next().value);
       const complete = (status, message) => {

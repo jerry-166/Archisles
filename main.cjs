@@ -11,8 +11,11 @@ const { writeFile, rename, unlink } = require('node:fs/promises');
 const { DatabaseSync } = require('node:sqlite');
 
 // Electron 自动通知注册也按应用名称选择快捷方式；开发版名称必须与正式版分开。
-app.setName(app.isPackaged ? '行动工作台' : '行动工作台（开发）');
-if (process.env.CLIENT_DATA_DIR) app.setPath('userData', path.resolve(process.env.CLIENT_DATA_DIR));
+// 沿用原目录，保留数据库、加密配置和插件。
+const legacyDirectory = app.isPackaged ? '行动工作台' : '行动工作台（开发）';
+app.setName(app.isPackaged ? 'Archisles' : 'Archisles（开发）');
+app.setPath('userData', process.env.CLIENT_DATA_DIR ? path.resolve(process.env.CLIENT_DATA_DIR)
+  : path.join(app.getPath('appData'), legacyDirectory));
 const notificationAppId = app.isPackaged ? 'local.campus.action-workbench' : 'local.campus.action-workbench.dev';
 app.setAppUserModelId(notificationAppId);
 app.setToastActivatorCLSID(app.isPackaged ? '{0B618BF1-E7C1-4AFE-BAD4-069C5EBEB9B0}' : '{33789746-70B1-47B1-8FB9-878060F16E4C}');
@@ -38,6 +41,8 @@ let dashboardWriteApi = null;
 let dashboardWriteError = null;
 // 写入层自己那条连接也要留着，插件数据镜像前必须先关掉，否则新记录写不进去（库被占用）。
 let dashboardWriterDb = null;
+// 招聘来源存储（recruitment_sources / wechat_messages / job_postings 扩展列）：懒打开，镜像与导入前同样关掉。
+let recruitmentStore = null;
 // 插件库 → 客户端库的镜像：启动时同步一次，之后插件每次落盘再增量同步，避免看板一直显示旧快照。
 let mirrorSignature = '';
 let mirrorTimer = null;
@@ -94,9 +99,12 @@ async function getDashboardFile() {
   const file = resolveDashboardDatabase({ roots, fallback });
   if (!existsSync(file)) {
     const source = resolveWebDatabase({ roots });
-    if (!source) throw new Error('未找到客户端数据库，也没有可导入的 web 端数据（data/dashboard.db）。请把 dashboard.db 放到应用目录，或设置 WORKBENCH_WEB_DB_PATH 后重试。');
-    const result = importFromWebDatabase({ source, target: file });
-    console.log(`[dashboard] 已从 web 端数据导入客户端数据库：${result.target}（来源 ${result.source}，源库未被改动）`);
+    if (source) {
+      importFromWebDatabase({ source, target: file });
+    } else {
+      const { createEmptyDashboard } = await import('./shared/dashboard-empty.js');
+      createEmptyDashboard(file);
+    }
   }
   dashboardFile = file;
   return file;
@@ -140,12 +148,32 @@ async function getDashboardWriteApi() {
   return dashboardWriteApi;
 }
 
+async function getRecruitmentStore() {
+  if (recruitmentStore) return recruitmentStore;
+  const { createRecruitmentStore } = await import('./shared/recruitment-store.js');
+  const file = await getDashboardFile();
+  recruitmentStore = createRecruitmentStore({ databaseFile: file });
+  return recruitmentStore;
+}
+
+/** 暴露给招聘插件的存储方法（插件运行时里 await 调用）；全部指向同一个懒加载连接。 */
+function recruitmentStoreService() {
+  const names = ['listSources', 'getSource', 'saveSource', 'updateSource', 'removeSource', 'insertMessages', 'listMessages',
+    'saveCandidates', 'listCandidates', 'getCandidate', 'resolveCandidate', 'ingestPostings', 'ingestSma', 'summary',
+    'archiveLegacyPostings', 'cleanupMessages', 'getPosting', 'updatePostingStatus', 'recoverPosting', 'refilterPostings'];
+  const service = {};
+  for (const name of names) service[name] = async (...args) => (await getRecruitmentStore())[name](...args);
+  return service;
+}
+
 /** 关掉读写层连接：镜像前要让出手上的库句柄，下次取数时会自动重连。 */
 function closeDashboardConnections() {
   try { dashboardDb?.close(); } catch { /* 句柄已失效时忽略 */ }
   try { dashboardWriterDb?.close(); } catch { /* 句柄已失效时忽略 */ }
+  try { recruitmentStore?.close(); } catch { /* 句柄已失效时忽略 */ }
   dashboardDb = null; dashboardApi = null; dashboardError = null;
   dashboardWriterDb = null; dashboardWriteApi = null; dashboardWriteError = null;
+  recruitmentStore = null;
 }
 
 /**
@@ -213,7 +241,7 @@ app.on('before-quit', (event) => {
   if (shuttingDown || !host) return;
   event.preventDefault(); shuttingDown = true;
   desktopNotifications?.dispose();
-  host.close().finally(() => app.quit());
+  host.close().finally(() => { closeDashboardConnections(); app.quit(); });
 });
 
 if (locked) app.whenReady().then(async () => {
@@ -222,7 +250,12 @@ if (locked) app.whenReady().then(async () => {
   const localBusiness = path.join(localDir, 'data', 'workbench.db');
   recoverRestore(localDir);
   const { createHost } = await import('./core/host.js');
-  const { createDesktopNotifications } = await import('./desktop/notifications.js');
+  const { createDesktopNotifications, refreshLegacyIcons } = await import('./desktop/notifications.js');
+  if (process.platform === 'win32' && process.env.CLIENT_TESTING !== '1') {
+    await refreshLegacyIcons({ app, shell, appId: notificationAppId }).catch(() => {
+      console.warn('旧快捷方式图标未能更新，继续启动。');
+    });
+  }
   desktopNotifications = createDesktopNotifications({ app, shell, Notification, appId: notificationAppId,
     testing: process.env.CLIENT_TESTING === '1' && process.env.CLIENT_NATIVE_PROBE !== '1' });
   userPluginsDir = !app.isPackaged && process.env.CLIENT_USER_PLUGINS_DIR
@@ -308,6 +341,10 @@ if (locked) app.whenReady().then(async () => {
         encrypt(value) { if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密存储不可用，未保存授权码'); return safeStorage.encryptString(value).toString('base64'); },
         decrypt(value) { try { return safeStorage.decryptString(Buffer.from(value, 'base64')); } catch { throw new Error('授权码无法解密，请在当前系统重新配置'); } },
       },
+      // 招聘插件（微信群招聘接入）：来源表、消息、候选与岗位明细统一存客户端自己的 workbench.db。
+      recruitmentStore: recruitmentStoreService(),
+      // 插件运行目录：招聘插件的 WDA 本地兜底通道把解密快照与扫描脚本放在这里，不写微信源库。
+      dataDir: app.getPath('userData'),
     },
     async onNotification(notification, preferences) {
       const result = await desktopNotifications.deliver(notification, preferences.nativeNotifications);
@@ -316,11 +353,23 @@ if (locked) app.whenReady().then(async () => {
       if (['failed', 'unsupported'].includes(result.status)) throw new Error(result.message);
     },
   });
+  // 启动时就把招聘来源表补齐（旧库首次升级会在这里建表/回填 source_id），页面随后就能按来源分页查询。
+  try { await getRecruitmentStore(); } catch (error) { console.warn('[recruitment] 招聘来源表初始化失败：', error.message); }
   window = new BrowserWindow({
-    width: 1240, height: 860, minWidth: 680, minHeight: 580, backgroundColor: '#f7f6f3',
-    title: '行动工作台', autoHideMenuBar: true, show: false,
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true },
+    width: 1240, height: 860, minWidth: 680, minHeight: 580, backgroundColor: '#faf8ee',
+    title: 'Archisles', icon: path.join(__dirname, 'assets/archisles/icons/app-256.png'), autoHideMenuBar: true, show: false,
+    webPreferences: { additionalArguments: ['--workbench-version=' + app.getVersion()], preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true },
   });
+  // Windows 外壳无法从 asar 中读取 ICO。正式版使用 EXE 内嵌图标，开发版指向磁盘文件。
+  if (process.platform === 'win32') {
+    window.setAppDetails({
+      appId: notificationAppId,
+      appIconPath: app.isPackaged ? process.execPath : path.join(__dirname, 'assets/archisles/icons/archisles.ico'),
+      appIconIndex: 0,
+      relaunchCommand: app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`,
+      relaunchDisplayName: app.getName(),
+    });
+  }
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   // 字号设置存的是缩放比例（0.9–1.2），首屏之前就应用，避免打开时先闪一下小字
   const savedZoom = Number(readUiState().ui_prefs?.zoom);
@@ -373,12 +422,41 @@ if (locked) app.whenReady().then(async () => {
     async dashboardApi({ path: target }) {
       const api = await getDashboardApi();
       if (!api) return { ok: false, error: dashboardError ? dashboardError.message : '读取层不可用' };
+      if (target.startsWith('/inbox-index?')) {
+        try {
+          const { inboxPage } = await import('./shared/inbox-index.js');
+          const params = new URLSearchParams(target.split('?')[1]);
+          const store = (await host.exportState()).plugins?.['mail-workflow'];
+          const tables = store?.enabled === false || params.get('plugin') !== '1' ? null : store?.data?.database?.tables;
+          await getDashboardApi();
+          return { ok: true, data: inboxPage(dashboardDb, tables, params) };
+        } catch (error) { return { ok: false, error: error.message }; }
+      }
       return api(target);
     },
     // 求职数据写入层：只接受白名单操作名，写库前已做一次备份。
+    async localExtraction(request) {
+      const { localExtraction } = await import('./shared/local-extraction.js');
+      return localExtraction(request);
+    },
     async dashboardWrite({ operation, payload }) {
       const api = await getDashboardWriteApi();
       if (!api) return { ok: false, error: dashboardWriteError ? dashboardWriteError.message : '写入层不可用' };
+      if (['event.time','event.status','event.delete','event.verify'].includes(operation)) {
+        const db = dashboardWriterDb;
+        const link = db.prepare("SELECT 1 FROM sqlite_master WHERE name='synced_events'").get()
+          && db.prepare('SELECT s.* FROM synced_events s JOIN events e ON e.id=s.local_id AND e.message_id=s.message_id WHERE e.id=?').get(Number(payload.id));
+        if (link) {
+          try {
+            const source = (await host.exportState()).plugins?.['mail-workflow']?.data?.database?.tables?.events?.find(row => row.id === link.plugin_id && row.message_id === link.message_id);
+            if (!source) throw new Error('邮件来源已变化，请刷新后重试');
+            await host.invoke('mail-workflow', operation, { ...payload, id: link.plugin_id });
+            await syncMailPlugin('手动修改安排');
+            await reconcileGrowth(operation);
+            return { ok: true, data: { id: payload.id } };
+          } catch (error) { return { ok:false, error:error.message }; }
+        }
+      }
       const result = await api(operation, payload);
       if (result?.ok) await reconcileGrowth(operation);
       return result;
@@ -410,7 +488,7 @@ if (locked) app.whenReady().then(async () => {
     },
     async testNotification() {
       const state = await host.snapshot();
-      const result = await desktopNotifications.deliver({ title: '行动工作台 · 通知测试', body: '这是一条测试通知。任务完成后，也会通过这个渠道提醒你。' }, state.preferences.nativeNotifications);
+      const result = await desktopNotifications.deliver({ title: 'Archisles · 通知测试', body: '这是一条测试通知。任务完成后，也会通过这个渠道提醒你。' }, state.preferences.nativeNotifications);
       host.recordLog(['shown', 'unconfirmed'].includes(result.status) ? 'info' : 'warn', `Windows 通知测试：${result.message || result.status}`);
       return result;
     },
@@ -424,7 +502,7 @@ if (locked) app.whenReady().then(async () => {
       return parsed.href;
     },
     async exportBackup() {
-      const result = await dialog.showSaveDialog(window, { title: '导出工作台备份', defaultPath: `行动工作台备份-${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: 'JSON 备份', extensions: ['json'] }] });
+      const result = await dialog.showSaveDialog(window, { title: '导出工作台备份', defaultPath: `Archisles-备份-${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: 'JSON 备份', extensions: ['json'] }] });
       if (result.canceled || !result.filePath) return false;
       const target = path.resolve(result.filePath);
       if (path.extname(target).toLowerCase() !== '.json' ||
@@ -480,6 +558,19 @@ if (locked) app.whenReady().then(async () => {
         setTimeout(() => { app.relaunch(); app.exit(0); }, 900);
       }
       return { status: 'imported', backup: before };
+    },
+    async localGuide() {
+      const { buildLocalGuide } = await import('./core/local-guide.js');
+      return buildLocalGuide({ root: __dirname, appVersion: app.getVersion() });
+    },
+    async prGuide() {
+      const { buildPrGuide, PR_CONFIRMATION_ITEMS, PR_CONFIRMATION_VERSION } = await import('./core/pr-submission.js');
+      return { markdown: buildPrGuide(), items: PR_CONFIRMATION_ITEMS, version: PR_CONFIRMATION_VERSION };
+    },
+    async copyText(request) {
+      if (typeof request.text !== 'string' || !request.text || request.text.length > 300000) throw new Error('复制内容无效');
+      electron.clipboard.writeText(request.text);
+      return true;
     },
   };
   ipcMain.handle('client:request', async (event, request) => {

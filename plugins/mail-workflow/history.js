@@ -18,12 +18,12 @@ const sources = {
   },
   attempts: {
     source: 'reminder_attempts a JOIN reminder_tasks t ON t.id=a.task_id LEFT JOIN events e ON e.id=t.event_id',
-    columns: `a.id,a.task_id,a.started_at,a.finished_at,a.state,a.error,t.channel,${company} AS company`,
+    columns: `a.id,a.task_id,t.event_id,a.started_at,a.finished_at,a.state,a.error,t.channel,${company} AS company`,
     date: 'a.started_at', state: 'a.state', channel: 't.channel', term: company, key: 'a.rowid',
   },
 };
 
-export function readMailHistory(db, { kind, page = 0, limit = 20, query, state, channel, from, to }) {
+export function readMailHistory(db, { kind, page = 0, limit = 20, query, state, channel, from, to, taskId }) {
   const entry = Object.hasOwn(sources, kind) && sources[kind];
   if (!entry) throw new Error('历史类型不支持');
   if (!Number.isSafeInteger(page) || page < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
@@ -50,6 +50,7 @@ export function readMailHistory(db, { kind, page = 0, limit = 20, query, state, 
     add(`julianday(${entry.date})${operator}julianday(?)`, value);
   }
   if (from && to && Date.parse(from) >= Date.parse(to)) throw new Error('结束日期必须晚于起始日期');
+  if (taskId != null && (kind === 'tasks' || kind === 'attempts')) add('t.id=?',taskId);
   const scope = `FROM ${entry.source}${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}`;
   const total = db.prepare(`SELECT COUNT(*) AS n ${scope}`).get(...values).n;
   const count = Math.ceil(total / limit);

@@ -1,3 +1,4 @@
+import { reviewMail } from '../../shared/mail-review.js';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -101,7 +102,8 @@ export async function createPlugin(ctx) {
   }
   function write(operation, { historical = false, skipIfUnchanged = false } = {}) {
     let staged;
-    return sql.write(async () => { const result = await operation(); staged = refreshModel(); return result; }, (state, effects) => {
+    return sql.write(async () => { const result = await operation(); if (!skipIfUnchanged) audit.reconcile(); staged = refreshModel(); return result; }, (state, effects, result) => {
+      if (result?.deletedMessages?.length) state.removedEvents = [...new Set([...(state.removedEvents || []), ...result.deletedMessages])];
       updateFacts(state, historical, staged);
       notifyBrowser(effects, outbox.splice(0));
       effects.emit('mail.changed', { historical });
@@ -187,7 +189,7 @@ export async function createPlugin(ctx) {
           throw new Error('这项安排已经处理，请返回列表查看最新结果。');
         }
       }
-      return mail.resolve(id, patch);
+      return reviewMail(db, mail, id, patch, input.acceptMissingPosition === true);
     }, { historical: true }),
     'mail.alias': (input) => write(() => mail.alias(input), { historical: true }),
     'mail.round': (input) => write(() => mail.confirmRound(Number(input.id), input)),
@@ -219,6 +221,7 @@ export async function createPlugin(ctx) {
       const sources = new Set(ids.flatMap((id) => db.prepare('SELECT message_id FROM mail_links WHERE event_id=?').all(id).map((row) => row.message_id)));
       const links = ids.flatMap((id) => db.prepare('SELECT * FROM mail_record_events WHERE event_id=?').all(id));
       for (const link of links) db.prepare("INSERT OR REPLACE INTO mail_record_suppressions VALUES(?,?,?,'用户删除日程')").run(link.message_id, link.record_key, link.position_key);
+      const deletedMessages = ids.map(id => eventRow(id).message_id).filter(Boolean);
       for (const id of ids) { db.prepare('DELETE FROM events WHERE id=?').run(id); db.prepare('DELETE FROM reminders_log WHERE event_id=?').run(id); }
       for (const link of links) if (!db.prepare('SELECT 1 FROM mail_record_events WHERE message_id=? AND record_key=?').get(link.message_id, link.record_key)) db.prepare("UPDATE mail_records SET state='ignored',user_confirmed=1,reason='用户删除此安排，原文保留' WHERE message_id=? AND record_key=?").run(link.message_id, link.record_key);
       for (const source of sources) {
@@ -227,10 +230,31 @@ export async function createPlugin(ctx) {
         else if (!db.prepare('SELECT 1 FROM mail_links WHERE message_id=?').get(source)) db.prepare("UPDATE mail_messages SET state='ignored',user_confirmed=1,reason='用户删除日程，原文保留' WHERE id=?").run(source);
       }
       syncSharedSessions(db);
-      return { deleted: ids.length };
+      return { deleted: ids.length, deletedMessages };
     }),
     async 'mail.open'(input) { const url = eventRow(input.id).source_url; if (!url || !/^https?:\/\//i.test(url)) throw new Error('没有可打开的 HTTP/HTTPS 来源链接'); if (!ctx.services.openExternal) throw new Error('此环境不能打开外部链接'); await ctx.services.openExternal(new URL(url).href); },
     'reminder.rules': (input) => write(() => {
+      if (Array.isArray(input.batch)) {
+        const type = input.event_type;
+        if (!types.includes(type) || !Array.isArray(input.initial)) throw new Error('规则参数无效');
+        const current = db.prepare('SELECT * FROM reminder_rules WHERE event_type=? ORDER BY offset_minutes DESC').all(type);
+        if (current.length !== input.initial.length || current.some((row,i) => {
+          const old = input.initial[i];
+          return row.id !== old.id || row.offset_minutes !== old.offset || !!row.enabled !== old.enabled || (row.channel || 'both') !== old.channel;
+        })) throw new Error('规则已变化，请重新打开编辑器');
+        const offsets = new Set(), ids = new Set();
+        for (const row of input.batch) {
+          if (!Number.isInteger(row.offset) || row.offset < 0 || row.offset > 10080 || offsets.has(row.offset)
+              || typeof row.enabled !== 'boolean' || !['browser','email','both'].includes(row.channel)
+              || (row.id != null && (!current.some(old => old.id === row.id) || ids.has(row.id)))) throw new Error('规则无效或重复，未保存任何修改');
+          offsets.add(row.offset);
+          ids.add(row.id);
+        }
+        db.prepare('DELETE FROM reminder_rules WHERE event_type=?').run(type);
+        const insert = db.prepare('INSERT INTO reminder_rules(id,event_type,offset_minutes,enabled,channel) VALUES(?,?,?,?,?)');
+        for (const row of [...input.batch].sort((a,b) => Number(a.id == null)-Number(b.id == null))) insert.run(row.id ?? null,type,row.offset,Number(row.enabled),row.channel);
+        return { count: offsets.size };
+      }
       const { id, event_type: type, offset_minutes: offset, enabled, create, remove, channel = 'both', all = false } = input;
       if (!types.includes(type) || typeof enabled !== 'boolean') throw new Error('提醒规则无效，请重新打开设置');
       if (all) {

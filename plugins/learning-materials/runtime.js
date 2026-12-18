@@ -72,6 +72,11 @@ export async function createPlugin(ctx) {
       return write(() => materials.saveRoot({ ...input, path: directory }, undefined, companyOptions(), hostAliases()));
     },
     'root.update': async (input) => {
+      if (input.rebind) {
+        const directory = await ctx.services.pickDirectory?.();
+        if (!directory) return { cancelled: true };
+        input = { ...input, path: directory };
+      }
       await freshCompanies();
       return write(() => materials.saveRoot(input, input.id, companyOptions(), hostAliases()));
     },
@@ -89,7 +94,19 @@ export async function createPlugin(ctx) {
       const result = materials.resource(input.id, input.relative);
       return { mime: result.mime, base64: result.buffer.toString('base64') };
     },
-    'material.history': (input) => sql.read(() => materials.history(input.id, input)),
+    'material.history': (input) => {
+      if (!input.actionId) return sql.read(() => materials.history(input.id, input));
+      return write(() => {
+        const note = String(input.note || '').trim();
+        const at = new Date(input.at);
+        if (!Number.isFinite(at.getTime()) || at > new Date(clock()) || note.length > 2000) throw new Error('请核对时间和体会长度');
+        const result = sql.db.prepare("UPDATE material_actions SET at=?,note=? WHERE id=? AND material_id=? AND type IN ('study','review') AND at=? AND COALESCE(note,'')=?")
+          .run(at.toISOString(),note,input.actionId,input.id,input.originalAt,input.originalNote || '');
+        if (!result.changes) throw new Error('记录已变化，请重新打开学习历史');
+        materials.refreshFacts({ silent: true });
+        return { saved: true };
+      });
+    },
     'material.update': (input) => write(() => materials.update(input.id, input)),
     'material.company': async ({ id, companyId }) => {
       await freshCompanies();
@@ -128,9 +145,13 @@ export async function createPlugin(ctx) {
       return sql.write(() => materials.removeCompanyAlias(id));
     },
     // 文件名里的公司在档案里没有时，直接建一份，不用切到公司档案页。
-    'company.create': async ({ name, notes }) => {
+    'company.create': async ({ name, notes, single }) => {
       if (!ctx.services.dashboardWrite) throw new GrowthError('当前环境不能写公司档案，请到「公司档案」手动添加', 409);
       const created = await hostWrite('company.create', { name, notes });
+      if (single) {
+        await loadCompanies();
+        return { company: { id: String(created.id), name: created.name }, source: 'archive' };
+      }
       // 刚补的公司往往就是为了对上刚放进目录的面经：顺手把已关联目录重扫一遍再自动关联。
       for (const root of materials.roots().filter((row) => row.active)) {
         try { await write(() => materials.scan(root.id, companyOptions(), hostAliases())); }

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>读书计数器</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <p>今年读完了</p>
+    <div class="count"><output id="count">—</output> 本书</div>
+    <div class="buttons">
+      <button id="add" disabled>＋ 加一本</button>
+      <button id="undo" disabled>撤销上一次</button>
+    </div>
+    <p id="status" role="status">正在读取…</p>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

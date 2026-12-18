@@ -5,11 +5,15 @@ const request = async (type, data = {}) => {
   return result.data;
 };
 contextBridge.exposeInMainWorld('workbench', {
+  version: process.argv.find(arg => arg.startsWith('--workbench-version='))?.split('=')[1],
   community: (message) => ipcRenderer.invoke('community:page', message),
   onCommunityShortcut: (callback) => { ipcRenderer.on('community:shortcut', (_event, key) => callback(key)); },
   onStoreApproval: callback => { ipcRenderer.on('store:approval', (_event, message) => callback(message)); },
   approveInstall: (token, value) => request('approveInstall', { token, value }),
   installFromStore: (pluginId, rollback = false) => request('installFromStore', { pluginId, rollback }),
+  localGuide: () => request('localGuide'),
+  prGuide: () => request('prGuide'),
+  copyText: (text) => request('copyText', { text }),
   onCommunityInvalidated: callback => { ipcRenderer.on('community:invalidate', (_event, id) => callback(id)); },
   onCommunityChanged: (callback) => { ipcRenderer.on('community:changed', (_event, id) => callback(id)); },
   onCommunityStopped: (callback) => { ipcRenderer.on('community:stopped', (_event, id) => callback(id)); },
@@ -61,6 +65,7 @@ contextBridge.exposeInMainWorld('workbench', {
   importBackup: () => request('importBackup'),
   openDataDirectory: () => request('openDataDirectory'),
   /** 用系统默认浏览器打开外部链接；主进程只放行 http/https。 */
+  localExtraction: (kind, text) => request('localExtraction', { kind, text }),
   openExternal: (url) => request('openExternal', { url }),
   pathForFile: (file) => webUtils.getPathForFile(file),
   pickPath: (kind, defaultPath) => request('pickPath', { kind, defaultPath }),
